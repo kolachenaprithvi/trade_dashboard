@@ -58,6 +58,7 @@ html[data-theme="light"] .dashboard-market-metrics .vix-summary strong{color:#1f
 .oi-panel-caption{margin:8px 0 0;color:#7f8a96;font-size:clamp(9px,calc(var(--market-data-size) * .32),12px)}
 .oi-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:12px}
 .oi-contract-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.oi-near-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
 .oi-summary-grid>div{display:flex;min-width:0;flex-direction:column;justify-content:center;gap:7px;padding:10px;border:1px solid #242c36;border-radius:5px;background:#0e1318}
 .oi-summary-grid span{font:600 9px 'DM Mono',monospace;color:#78848f;white-space:nowrap}
 .oi-summary-grid strong{font:800 clamp(16px,calc(var(--market-data-size) * .66),26px) 'DM Mono',monospace;color:#dce2e8;white-space:nowrap}

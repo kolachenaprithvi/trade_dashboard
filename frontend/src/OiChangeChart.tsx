@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
 
 type OiChartRow = {
   strike_price?: number
@@ -9,6 +9,7 @@ type OiChartRow = {
 type OiPoint = { strike: number; callChange: number | null; putChange: number | null }
 
 const rangeOptions: Array<number | 'all'> = [5, 10, 15, 20, 'all']
+export type OiStrikeRange = number | 'all'
 const chartHeight = 340
 const chartTop = 24
 const chartBottom = 82
@@ -28,13 +29,14 @@ function formatAxisValue(value: number) {
   return `${value < 0 ? '-' : ''}${compact}`
 }
 
-export default function OiChangeChart({ chain, spot, loading, error }: {
+export default function OiChangeChart({ chain, spot, loading, error, range, onRangeChange }: {
   chain: OiChartRow[]
   spot?: number | null
   loading: boolean
   error: string
+  range: OiStrikeRange
+  onRangeChange: (range: OiStrikeRange) => void
 }) {
-  const [range, setRange] = useState<number | 'all'>(10)
   const points = useMemo(() => chain
     .map(row => {
       const call = row.call_options?.market_data
@@ -91,7 +93,7 @@ export default function OiChangeChart({ chain, spot, loading, error }: {
           key={option}
           type="button"
           className={range === option ? 'selected' : ''}
-          onClick={() => setRange(option)}
+          onClick={() => onRangeChange(option)}
           aria-pressed={range === option}
         >{option === 'all' ? 'All' : `±${option}`}</button>)}
       </div>

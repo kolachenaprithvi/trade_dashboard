@@ -327,7 +327,7 @@ function App() {
         putOi: totals.putCount ? totals.putOi : null,
         callChange: totals.callChangeCount ? totals.callChange : null,
         putChange: totals.putChangeCount ? totals.putChange : null,
-        pcr: totals.callCount && totals.putCount && totals.callOi > 0 ? totals.putOi / totals.callOi : null,
+        pcr: totals.callChangeCount && totals.putChangeCount && totals.callChange !== 0 ? totals.putChange / totals.callChange : null,
       }
     }
     return { atm: strikes[atmIndex].strike_price, near: summarize(10), wide: summarize(20) }
@@ -355,7 +355,7 @@ function App() {
           <div className="panel-title-row"><h3>Today's OI change · ±10 strikes</h3><span className="unavailable-pill">{chainLoading ? 'LOADING' : chainError ? 'API ERROR' : chain.length ? 'SNAPSHOT' : 'NO DATA'}</span></div>
           <p className="oi-panel-caption">Calls and puts around ATM {oiBands?.atm == null ? '' : `(${fmt(oiBands.atm, 0)})`} · {symbols.find(symbol => symbol.id === selected)?.label || selected}</p>
           {chainError && <div className="oi-inline-error">{chainError}</div>}
-          <div className="oi-summary-grid oi-near-grid"><div><span>CALL OI CHANGE</span><strong className={oiBands?.near.callChange == null ? '' : oiBands.near.callChange >= 0 ? 'up' : 'down'}>{signedOi(oiBands?.near.callChange)}</strong></div><div><span>PUT OI CHANGE</span><strong className={oiBands?.near.putChange == null ? '' : oiBands.near.putChange >= 0 ? 'up' : 'down'}>{signedOi(oiBands?.near.putChange)}</strong></div><div><span>PCR</span><strong>{fmt(oiBands?.near.pcr)}</strong></div></div>
+          <div className="oi-summary-grid oi-near-grid"><div><span>CALL OI CHANGE</span><strong className={oiBands?.near.callChange == null ? '' : oiBands.near.callChange >= 0 ? 'up' : 'down'}>{signedOi(oiBands?.near.callChange)}</strong></div><div><span>PUT OI CHANGE</span><strong className={oiBands?.near.putChange == null ? '' : oiBands.near.putChange >= 0 ? 'up' : 'down'}>{signedOi(oiBands?.near.putChange)}</strong></div><div><span>PCR (OI CHANGE)</span><strong>{fmt(oiBands?.near.pcr)}</strong></div></div>
         </div>
         <div className="panel metric-panel">
           <div className="panel-title-row"><h3>Contract OI · ±20 strikes</h3><span className="unavailable-pill">{chainLoading ? 'LOADING' : chainError ? 'API ERROR' : chain.length ? 'SNAPSHOT' : 'NO DATA'}</span></div>

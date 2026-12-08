@@ -12,3 +12,11 @@ venv/
 .DS_Store
 
 work/
+
+*.db
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+*.db-shm
+*.db-wal
+*.log

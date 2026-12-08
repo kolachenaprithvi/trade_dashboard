@@ -11,6 +11,14 @@ A private NSE index F&O dashboard foundation with a React + Vite + TypeScript fr
 - The Overview chart displays verified Upstox candles at selectable 1/3/5/10/15/30-minute, 1/2/3/4-hour, daily, weekly, monthly, and yearly intervals. The yearly interval aggregates monthly OHLCV data. Horizontal and vertical scroll controls complement the chart's built-in zoom and drag controls. EMA 50/100/200, RSI 14, session-reset VWAP, and Supertrend overlays are available. When Upstox supplies no index volume, VWAP displays an equal-weight candle-price proxy and identifies it as such. Supertrend period and multiplier are configurable. The index, timeframe, overlays, and Supertrend settings save in this browser and restore on return; this does not sync across browsers or devices. The chart supports fullscreen, but uses Upstox candle data rather than TradingView market data.
 - Swing Trade scans NSE single-stock F&O underlyings matched to NSE equities, then filters for a ₹200–₹5,000 latest close and at least 1,000,000 daily volume. It applies the notebook's daily continuation/reversal rules and requires hourly EMA/RSI confirmation plus aligned Supertrend 7,2 and 10,3 on the latest completed hourly candle. Historical requests are serialized and paced, 429 responses honor `Retry-After` or use bounded backoff, and hourly candles use quarter-sized chunks. The rate-limit protection can make a full-universe scan take several minutes. The indicator-alignment score is a heuristic, not a probability. The scan does not fetch options or calculate spread legs; those workbook tabs are intentionally cleared. Results are exported into the supplied workbook template from `backend/app/templates/` and are available for download for 30 minutes after a scan.
 
+## Paper trading ledger
+
+- Paper Trading is a manual simulation ledger. Saving or closing a position only records user-entered prices; the app never sends broker orders or fabricates fills.
+- Each record stores strategy, instrument, long/short direction, entry and exit price, quantity, multiplier, estimated total fees, optional stop/target levels, notes, and UTC timestamps. P&L is calculated on the server as direction × price change × quantity × multiplier − fees. For options, enter the lot size as the multiplier; for a spread, record its net entry and exit value as one position.
+- The Strategy Library saves a reusable name, notes, and (for builder-created strategies) the full option structure. Select a saved strategy when logging a trade; new trades cannot use an unsaved free-text label. Existing trade names are copied into the library at startup so prior history remains usable.
+- Results include closed-trade win rate, net realized P&L, average win/loss, profit factor, realized max drawdown, and expectancy, grouped by strategy name. Open positions are excluded from realized statistics; unrealized P&L is not guessed. Use a consistent strategy label to compare its trades.
+- Local development uses SQLite at `backend/tradely.db` with `DATABASE_URL=sqlite:///./tradely.db` in the repository-root `.env`. For free cloud hosting, use a managed PostgreSQL provider such as Neon and set its PostgreSQL connection URL as the Render `DATABASE_URL` secret. SQLite remains available for local work; the API uses the same paper-trade schema on both databases. Local and hosted databases are separate, so trades do not sync between them automatically.
+
 ## Local run
 
 1. Copy `.env.example` to `.env` in the repository root and set a long `DASHBOARD_PASSWORD`. Keep `UPSTOX_ACCESS_TOKEN` blank for an empty-state preview, or set it privately in your local environment. Never paste a real token into source files or commit it.
@@ -33,7 +41,7 @@ A private NSE index F&O dashboard foundation with a React + Vite + TypeScript fr
    npm run dev
    ```
 
-The Vite dev server proxies `/api` and `/ws` to `http://localhost:8000`. Enter `DASHBOARD_PASSWORD` in the app's access prompt. The browser keeps that password only for its current tab session.
+The Vite dev server proxies `/api` and `/ws` to `http://localhost:8000`. Enter `DASHBOARD_PASSWORD` in the app's access prompt. The browser keeps that password only for its current tab session. To persist local paper trades, set `DATABASE_URL=sqlite:///./tradely.db` in `.env`. The local SQLite database and hosted PostgreSQL database are separate; import/export or synchronization is not included.
 
 If the page reports that the dashboard password is not configured, confirm that `.env` exists in the repository root, contains your `DASHBOARD_PASSWORD`, and restart the backend. The password entered in the browser must match it.
 
@@ -44,6 +52,9 @@ The project source is available in this public GitHub repository. Apply the root
 ### Render backend
 
 - Apply the root `render.yaml` Blueprint to create the **Web Service** from `backend/`. The Blueprint prompts you for `DASHBOARD_PASSWORD`. When ready, add `UPSTOX_ACCESS_TOKEN` in Render Environment. After creating the Cloudflare Pages site, set `CORS_ORIGINS` to its exact origin. Do not place credentials in build arguments, frontend variables, logs, or Git.
+- Create a free managed PostgreSQL database (recommended: Neon), choose the Singapore region for proximity to the Render service, copy its pooled PostgreSQL connection URL, and set it as `DATABASE_URL` in Render Environment. Keep it private and never put it in Git or chat. The API creates the paper-trading table automatically when it starts. Local SQLite is refused in production unless it is on an attached persistent disk; Render Free's filesystem is ephemeral. Do not put a local database file in Git.
+- Neon Free currently includes 1 GB PostgreSQL storage and 100 compute-hours per project each month; its compute suspends after 5 minutes idle and wakes when the API reconnects. Free projects include one manual snapshot and a short restore window, not scheduled backups. Check Neon's plan page before relying on current quotas. Render Free also sleeps after 15 minutes idle, so the first request can take longer while both services wake.
+- The dashboard currently uses one shared password and one shared paper-trading ledger. Anyone who can sign in to the dashboard can see and modify the same trades; per-user accounts/isolated portfolios are a later change.
 - Free instances sleep after 15 minutes without inbound HTTP/WebSocket traffic, can take about a minute to wake, and have an ephemeral filesystem. This app doesn't rely on local persistence. It is unsuitable for uninterrupted intraday monitoring on the free tier.
 - For stronger private access, put the Pages hostname behind Cloudflare Access and restrict it to your identity. The backend's password gate remains enabled as a second app-level check.
 
@@ -64,6 +75,10 @@ The repository is public, but dashboard API routes are password-protected. Confi
 - `GET /api/futures` resolves current-month index futures and fetches their quotes.
 - `GET /api/candles/{symbol}?timeframe=daily` returns verified daily candles for technical analysis.
 - `POST /api/swing-trade/scan` runs the authenticated NSE F&O directional scan and prepares a workbook export.
+- `GET/POST /api/paper-trading/strategies` lists saved strategies or saves a strategy definition.
+- `GET/POST /api/paper-trading` lists saved paper trades or records a simulated entry linked by its saved strategy name.
+- `PATCH /api/paper-trading/{trade_id}/close` records a manually entered simulated exit.
+- `GET /api/paper-trading/performance` reports realized results overall and by strategy.
 - `GET /api/swing-trade/export/{scan_id}` downloads that scan's workbook; it requires the dashboard password and expires after 30 minutes.
 - `WS /ws` is authenticated by a password in the first WebSocket frame (browser WebSockets do not support custom authorization headers). Use HTTPS/WSS in deployment. The REST API uses `X-Dashboard-Password`.
 - The backend redacts bearer tokens and password values from errors/logging. Do not enable request header/body logging at the proxy.
@@ -78,11 +93,14 @@ The repository is public, but dashboard API routes are password-protected. Confi
 - [Upstox Put/Call Option Chain](https://upstox.com/developer/api-documentation/get-pc-option-chain/)
 - [Upstox Historical Candle Data V3](https://upstox.com/developer/api-documentation/v3/get-historical-candle-data/)
 - [Render Free Services](https://render.com/docs/free)
+- [Neon Free plan limits](https://neon.com/docs/introduction/plans)
+- [Neon connection strings](https://neon.com/docs/connect/connect-from-any-app)
+- [Neon regions](https://neon.com/docs/introduction/regions)
 - [Cloudflare Pages Functions Pricing](https://developers.cloudflare.com/pages/functions/pricing/)
 
 
 ## Indicators and strategy context
 
 - Indicator calculations use daily OHLC candles returned by Upstox. Missing history or insufficient bars produce empty indicator values, never synthetic data.
-- Strategy Lab can display an aligned debit vertical only when EMA 20/50 and Supertrend agree and both option legs have usable bid/ask quotes. Premiums, maximum loss, maximum gain, and breakeven are per index point; lot size and charges are not included.
+- Strategy Lab includes an editable multi-leg options builder for NIFTY and BANK NIFTY, arranged with a leg editor and ready-made bullish/bearish/neutral/other templates beside the payoff analysis. Templates include single legs, verticals, ratio backspreads, condors, butterflies, straddles/strangles, and synthetic futures; custom positions can contain up to eight same-expiry legs. It displays expiry payoff, P&L scenarios, entry credit/debit, breakevens, max gain/loss, and Greeks when returned by Upstox. Saved templates are shared with the Paper Trading strategy library. Target-date/time-decay pricing, multi-expiry calendar strategies, probability of profit, and margin are not modeled because the necessary inputs are not available; the interface leaves those values unavailable rather than estimating them. Enter contract lot size and fees yourself.
 - The dashboard does not claim a spread win rate or predictive probability. A credible rate requires historical option-chain prices, conservative fills, costs, and out-of-sample validation. The displayed swing context and spread are research aids, not orders or a guarantee of results.

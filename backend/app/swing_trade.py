@@ -72,14 +72,14 @@ EXPORT_HEADERS = [
     "daily_rsi",
     "daily_adx",
     "relative_volume",
-    "hourly_close",
-    "hourly_rsi",
+    "75m_close",
+    "75m_rsi",
     "daily_supertrend_direction",
-    "hourly_supertrend_7_2_direction",
-    "hourly_supertrend_10_3_direction",
+    "75m_supertrend_7_2_direction",
+    "75m_supertrend_10_3_direction",
     "filter_volume",
     "daily_candle_time",
-    "hourly_candle_time",
+    "75m_candle_time",
 ]
 
 
@@ -337,7 +337,46 @@ async def _fetch_hourly_history(
     )
 
 
-def keep_completed_hourly_candles(frame: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
+async def _fetch_75m_history(
+    client: httpx.AsyncClient,
+    instrument_key: str,
+    as_of: date,
+    headers: dict[str, str],
+    request_gate: UpstoxRequestGate,
+) -> pd.DataFrame:
+    cursor = as_of - timedelta(days=180)
+    frames: list[pd.DataFrame] = []
+    while cursor <= as_of:
+        chunk_end = min(cursor + timedelta(days=89), as_of)
+        frame = await _fetch_candles(
+            client,
+            instrument_key,
+            "minutes",
+            "75",
+            chunk_end,
+            cursor,
+            headers,
+            request_gate,
+        )
+        if not frame.empty:
+            frames.append(frame)
+        cursor = chunk_end + timedelta(days=1)
+
+    if not frames:
+        return pd.DataFrame(columns=CANDLE_COLUMNS)
+    return (
+        pd.concat(frames, ignore_index=True)
+        .drop_duplicates(subset="timestamp")
+        .sort_values("timestamp")
+        .reset_index(drop=True)
+    )
+
+
+def _keep_completed_intraday_candles(
+    frame: pd.DataFrame,
+    interval_minutes: int,
+    now: datetime | None = None,
+) -> pd.DataFrame:
     if frame.empty:
         return frame
 
@@ -355,10 +394,18 @@ def keep_completed_hourly_candles(frame: pd.DataFrame, now: datetime | None = No
 
     if last_time.date() == current_time.date():
         session_close = last_time.normalize() + pd.Timedelta(hours=15, minutes=30)
-        candle_end = min(last_time + pd.Timedelta(hours=1), session_close)
+        candle_end = min(last_time + pd.Timedelta(minutes=interval_minutes), session_close)
         if current_time < candle_end:
             return frame.iloc[:-1].copy().reset_index(drop=True)
     return frame
+
+
+def keep_completed_hourly_candles(frame: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
+    return _keep_completed_intraday_candles(frame, 60, now)
+
+
+def keep_completed_75m_candles(frame: pd.DataFrame, now: datetime | None = None) -> pd.DataFrame:
+    return _keep_completed_intraday_candles(frame, 75, now)
 
 
 def calculate_supertrend(
@@ -626,14 +673,14 @@ async def _scan_stock(
                 "error": "Fewer than 220 daily candles returned",
             }
 
-        hourly = keep_completed_hourly_candles(
-            await _fetch_hourly_history(client, stock["instrument_key"], as_of, headers, request_gate)
+        hourly = keep_completed_75m_candles(
+            await _fetch_75m_history(client, stock["instrument_key"], as_of, headers, request_gate)
         )
         if hourly.empty or len(hourly) < 220:
             return {
                 **result_base,
-                "status": "INSUFFICIENT_HOURLY_DATA",
-                "error": "Fewer than 220 completed hourly candles returned",
+                "status": "INSUFFICIENT_75M_DATA",
+                "error": "Fewer than 220 completed 75-minute candles returned",
             }
 
         daily_indicators = scan_daily_direction(calculate_indicators(daily))
@@ -677,8 +724,8 @@ async def _scan_stock(
         if hourly_last[required_hourly].isna().any():
             return {
                 **result_base,
-                "status": "INVALID_HOURLY_INDICATORS",
-                "error": "Hourly indicator values are incomplete",
+                "status": "INVALID_75M_INDICATORS",
+                "error": "75-minute indicator values are incomplete",
             }
 
         hourly_long = (
@@ -870,27 +917,28 @@ def build_swing_trade_workbook(scan: dict[str, Any]) -> tuple[str, bytes]:
 
     method = workbook["Method and Limits"]
     notes = {
-        "Purpose": "Daily/hourly bullish and bearish stock-direction scan for NSE F&O underlyings.",
+        "Purpose": "Daily/75-minute bullish and bearish stock-direction scan for NSE F&O underlyings.",
         "Candidate filter": "NSE F&O underlyings matched to NSE equities, priced ₹200–₹5,000, with at least 1,000,000 daily volume.",
         "Export scope": "Directional Scan contains LONG and SHORT stock candidates. Spread tabs are blank because this scanner does not calculate option quotes or legs.",
-        "Hourly Supertrend confirmation": "Both 7,2 and 10,3 must agree on the latest completed hourly candle. The active hourly candle is ignored until it closes (the final 15:15 bar completes at the 15:30 market close).",
+        "75-minute Supertrend confirmation": "Both 7,2 and 10,3 must agree on the latest completed 75-minute candle. The active candle is ignored until it closes (the final 14:15 bar completes at the 15:30 market close).",
     }
+    legacy_labels = {"75-minute Supertrend confirmation": "Hourly Supertrend confirmation"}
     for label, note in notes.items():
         row_number = next(
             (
                 row[0].row
                 for row in method.iter_rows(min_col=1, max_col=1)
-                if row[0].value == label
+                if row[0].value == label or (legacy_labels.get(label) and row[0].value == legacy_labels[label])
             ),
             None,
         )
         if row_number is None:
             row_number = method.max_row + 1
-            method.cell(row_number, 1, label)
+        method.cell(row_number, 1, label)
         method.cell(row_number, 2, note)
     method["B12"] = "Directional score ranks indicator alignment; it is not a probability or guarantee of return."
     for row in method.iter_rows(min_row=1, max_row=method.max_row):
-        if row[0].value in {"Export scope", "Hourly Supertrend confirmation"}:
+        if row[0].value in {"Export scope", "75-minute Supertrend confirmation"}:
             row[1].alignment = Alignment(wrap_text=True, vertical="top")
 
     issues_sheet = workbook["Data Issues"] if "Data Issues" in workbook.sheetnames else workbook.create_sheet("Data Issues")

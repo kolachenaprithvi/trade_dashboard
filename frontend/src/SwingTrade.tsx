@@ -151,7 +151,7 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
       <div>
         <div className="eyebrow"><span className="eyebrow-line"/> MARKET INTELLIGENCE <span className="eyebrow-date">NSE F&O</span></div>
         <h1>Swing Trade</h1>
-        <p className="subtitle">Scan daily and completed hourly candles for bullish and bearish setups.</p>
+        <p className="subtitle">Scan daily and completed 75-minute candles for bullish and bearish setups.</p>
       </div>
       <div className="heading-controls">
         <button className="refresh-btn swing-run-button" onClick={() => void runScan()} disabled={scanning || downloading}>
@@ -164,8 +164,8 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
     <div className="panel swing-method">
       <div className="swing-method-icon"><TrendingUp size={17}/></div>
       <div>
-        <strong>Daily direction · hourly confirmation</strong>
-        <p>Checks NSE single-stock F&O names priced ₹200–₹5,000 with at least 1M daily volume. LONG/SHORT candidates require aligned daily conditions and hourly Supertrend 7,2 + 10,3 on the latest completed hour.</p>
+        <strong>Daily direction · 75-minute confirmation</strong>
+        <p>Checks NSE single-stock F&O names priced ₹200–₹5,000 with at least 1M daily volume. LONG/SHORT candidates require aligned daily conditions and 75-minute Supertrend 7,2 + 10,3 on the latest completed bar.</p>
         <span>Signals are heuristic screening results, not probabilities or investment advice. This scan does not fetch option chains or create spread legs.</span>
       </div>
     </div>
@@ -195,7 +195,7 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
         </div>
         {scan.rows.length ? <div className="table-scroll swing-table-scroll">
           <table className="swing-table">
-            <thead><tr><th>DIRECTION</th><th>SYMBOL</th><th>SETUP</th><th>SCORE</th><th>GRADE</th><th>DAILY CLOSE</th><th>DAILY RSI</th><th>DAILY ADX</th><th>REL. VOL.</th><th>HOURLY RSI</th><th>LAST HOURLY BAR</th></tr></thead>
+            <thead><tr><th>DIRECTION</th><th>SYMBOL</th><th>SETUP</th><th>SCORE</th><th>GRADE</th><th>DAILY CLOSE</th><th>DAILY RSI</th><th>DAILY ADX</th><th>REL. VOL.</th><th>75M RSI</th><th>LAST 75M BAR</th></tr></thead>
             <tbody>{scan.rows.map(row => <tr key={`${row.symbol}-${row.direction}`}>
               <td><span className={`swing-direction ${row.direction.toLowerCase()}`}>{row.direction === 'LONG' ? <TrendingUp size={13}/> : <TrendingDown size={13}/>} {row.direction}</span></td>
               <td className="swing-symbol">{row.symbol}</td>

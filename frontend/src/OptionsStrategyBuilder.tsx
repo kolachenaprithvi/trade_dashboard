@@ -8,7 +8,7 @@ type ChainRow = { strike_price?: number; call_options?: { instrument_key?: strin
 type Leg = { id: string; action: Action; type: OptionType; strike: string; premium: string; ratio: string }
 type Structure = { version: 1; kind: StrategyKind; underlying: string; expiry: string; lots: number; lotSize: number; fees: number; legs: Array<{ action: Action; type: OptionType; strike: number; premium: number; ratio: number }> }
 type SavedStrategy = { id: string; name: string; description: string; entry_rules: string; exit_rules: string; structure: Structure | null }
-type Props = { apiBaseUrl: string; password: string; onUnauthorized: () => void; selected: string; expiry: string; setExpiry: (expiry: string) => void; spot?: number | null; chain: ChainRow[]; chainLoading: boolean; chainError: string; suggestedLotSize?: number }
+type Props = { apiBaseUrl: string; password: string; onUnauthorized: () => void; onRequestUnderlying: (symbol: string) => void; selected: string; expiry: string; setExpiry: (expiry: string) => void; spot?: number | null; chain: ChainRow[]; chainLoading: boolean; chainError: string; suggestedLotSize?: number }
 
 const labels: Record<StrategyKind, string> = { CUSTOM: 'Custom multi-leg', BUY_CALL: 'Buy Call', SELL_PUT: 'Sell Put', BULL_CALL: 'Bull Call Spread', BULL_PUT: 'Bull Put Spread', CALL_RATIO_BACKSPREAD: 'Call Ratio Backspread', CALL_CONDOR: 'Call Condor', CALL_BUTTERFLY: 'Call Butterfly', LONG_SYNTHETIC: 'Long Synthetic Future', BUY_PUT: 'Buy Put', SELL_CALL: 'Sell Call', BEAR_CALL: 'Bear Call Spread', BEAR_PUT: 'Bear Put Spread', PUT_RATIO_BACKSPREAD: 'Put Ratio Backspread', PUT_CONDOR: 'Put Condor', PUT_BUTTERFLY: 'Put Butterfly', SHORT_SYNTHETIC: 'Short Synthetic Future', IRON_CONDOR: 'Iron Condor', IRON_BUTTERFLY: 'Iron Butterfly', LONG_STRADDLE: 'Long Straddle', SHORT_STRADDLE: 'Short Straddle', LONG_STRANGLE: 'Long Strangle', SHORT_STRANGLE: 'Short Strangle' }
 type Category = 'BULLISH' | 'BEARISH' | 'NEUTRAL' | 'OTHERS'
@@ -134,11 +134,11 @@ function PayoffChart({ legs, spot, lotSize, lots, fees }: { legs: Leg[]; spot?: 
     const y = (pnl: number) => 20 + (yMax - pnl) / (yMax - yMin) * 178
     return { low, high, x, y, raw, zeroY: y(0), points: raw.map(item => `${x(item.price)},${y(item.pnl)}`).join(' '), min, max }
   }, [legs, spot, lotSize, lots, fees])
-  if (!chart) return <div className="builder-chart-empty">Enter a strike and a quoted or manually entered premium for each leg to see its expiry payoff.</div>
+  if (!chart) return <div className="builder-chart-empty">Select an option chain with available quotes and enter strikes to see its expiry payoff.</div>
   return <div className="builder-chart-wrap"><div className="builder-chart-tooltip" aria-live="polite">{hover ? <><span>UNDERLYING PRICE <strong>{currency(hover.price)}</strong></span><span>ESTIMATED EXPIRY P&amp;L <strong className={hover.pnl >= 0 ? 'up' : 'down'}>{currency(hover.pnl)}</strong></span></> : <span>Hover or tap the payoff line to inspect price and P&amp;L.</span>}</div><svg className="builder-chart" viewBox="0 0 720 235" role="img" aria-label="Estimated spread profit and loss at expiry by underlying price" onPointerLeave={() => setHover(null)} onPointerMove={event => { const rect = event.currentTarget.getBoundingClientRect(); const graphX = Math.max(46, Math.min(696, (event.clientX - rect.left) / rect.width * 720)); const index = Math.max(0, Math.min(chart.raw.length - 1, Math.round((graphX - 46) / 650 * (chart.raw.length - 1)))); const point = chart.raw[index]; setHover({ price: point.price, pnl: payoffAt(point.price, legs, lotSize * lots, fees), x: graphX, y: chart.y(point.pnl) }) }}><line x1="46" x2="696" y1={chart.zeroY} y2={chart.zeroY} className="payoff-zero"/><line x1="46" x2="46" y1="20" y2="198" className="payoff-axis"/><polyline points={chart.points} className="payoff-line" fill="none"/><rect x="46" y="20" width="650" height="178" className="payoff-hover-target"/><polyline points={chart.points} className="payoff-line payoff-line-hit" fill="none"/><line x1="46" x2="696" y1={chart.zeroY} y2={chart.zeroY} className="payoff-zero"/>{hover && <><line x1={hover.x} x2={hover.x} y1="20" y2="198" className="payoff-hover-guide"/><circle cx={hover.x} cy={hover.y} r="5" className="payoff-hover-dot"/></>}{spot != null && spot >= chart.low && spot <= chart.high && <line x1={chart.x(spot)} x2={chart.x(spot)} y1="20" y2="198" className="payoff-spot"/>}<text x="46" y="220" className="payoff-label">{currency(chart.low)}</text><text x="696" y="220" textAnchor="end" className="payoff-label">{currency(chart.high)}</text><text x="8" y="28" className="payoff-label">P&amp;L</text><text x="690" y="14" textAnchor="end" className="payoff-label">Underlying at expiry</text></svg><div className="builder-chart-range">Visible range: {currency(chart.min)} to {currency(chart.max)} · Dashed marker: current spot</div></div>
 }
 
-export default function OptionsStrategyBuilder({ apiBaseUrl, password, onUnauthorized, selected, expiry, setExpiry, spot, chain, chainLoading, chainError, suggestedLotSize }: Props) {
+export default function OptionsStrategyBuilder({ apiBaseUrl, password, onUnauthorized, onRequestUnderlying, selected, expiry, setExpiry, spot, chain, chainLoading, chainError, suggestedLotSize }: Props) {
   const [kind, setKind] = useState<StrategyKind>('BULL_CALL')
   const [legs, setLegs] = useState<Leg[]>([])
   const [lots, setLots] = useState('1')
@@ -159,6 +159,8 @@ export default function OptionsStrategyBuilder({ apiBaseUrl, password, onUnautho
   const [accountMarginLoading, setAccountMarginLoading] = useState(false)
   const [marginLoading, setMarginLoading] = useState(false)
   const [marginError, setMarginError] = useState('')
+  const [pendingTemplate, setPendingTemplate] = useState<SavedStrategy | null>(null)
+  const pendingLoadStarted = useRef(false)
   const previousUnderlying = useRef(selected)
   const strikes = useMemo(() => chain.map(row => row.strike_price).filter((value): value is number => value != null).sort((a, b) => a - b), [chain])
   const safeLots = Math.max(1, Math.min(1000, Math.floor(numeric(lots, 1))))
@@ -253,15 +255,41 @@ export default function OptionsStrategyBuilder({ apiBaseUrl, password, onUnautho
     setLegs(current => current.length >= 8 ? current : [...current, strike == null ? blankLeg('BUY', 'CALL') : makeLeg(chain, 'BUY', 'CALL', strike)])
     setKind('CUSTOM')
   }
-  const loadTemplate = (item: SavedStrategy) => {
-    if (!item?.structure) { setError('This saved item contains text rules only. Choose a saved builder template.'); return }
-    if (item.structure.underlying !== selected) { setError(`This template is for ${item.structure.underlying}. Select that underlying in the terminal, then load it.`); return }
+  const applyTemplate = (item: SavedStrategy) => {
+    if (!item.structure) return
     if (item.structure.expiry) setExpiry(item.structure.expiry)
     setKind(item.structure.kind || 'CUSTOM')
     setLots(String(item.structure.lots || 1)); setLotSize(String(item.structure.lotSize || 1)); setFees(String(item.structure.fees || 0))
-    setLegs(item.structure.legs.map(leg => ({ id: legId(), ...leg, strike: String(leg.strike), premium: String(leg.premium), ratio: String(leg.ratio) })))
+    setLegs(item.structure.legs.map(leg => ({ id: legId(), ...leg, strike: String(leg.strike), premium: premiumAt(chain, leg.type, leg.action, leg.strike) || String(leg.premium), ratio: String(leg.ratio) })))
     setMessage(`Loaded “${item.name}”. Verify the latest expiry and quotes before using the chart.`); setError('')
   }
+  const loadTemplate = (item: SavedStrategy) => {
+    setError(''); setMessage('')
+    if (!item?.structure) { setError('This saved item contains text rules only. Choose a saved builder template.'); return }
+    if (item.structure.underlying !== selected) {
+      pendingLoadStarted.current = false
+      setPendingTemplate(item)
+      if (item.structure.expiry) setExpiry(item.structure.expiry)
+      setMessage(`Switching to ${item.structure.underlying} and loading its option chain…`)
+      onRequestUnderlying(item.structure.underlying)
+      return
+    }
+    pendingLoadStarted.current = false; setPendingTemplate(null)
+    applyTemplate(item)
+  }
+  useEffect(() => {
+    const structure = pendingTemplate?.structure
+    if (!structure || selected !== structure.underlying) return
+    if (chainLoading) { pendingLoadStarted.current = true; return }
+    if (!pendingLoadStarted.current) return
+    if (chainError || !chain.length) {
+      setError(`Could not load ${structure.underlying} contracts for this saved setup${chainError ? `: ${chainError}` : '.'}`)
+      setPendingTemplate(null); pendingLoadStarted.current = false
+      return
+    }
+    applyTemplate(pendingTemplate)
+    setPendingTemplate(null); pendingLoadStarted.current = false
+  }, [pendingTemplate, selected, chain, chainLoading, chainError])
   const saveTemplate = async () => {
     if (!templateName.trim()) { setError('Enter a name for this strategy template.'); return }
     if (legs.length < 1 || legs.some(leg => numeric(leg.strike) <= 0 || numeric(leg.premium) <= 0 || numeric(leg.ratio) <= 0)) { setError('Enter a valid strike, premium, and leg ratio for every leg.'); return }
@@ -274,7 +302,47 @@ export default function OptionsStrategyBuilder({ apiBaseUrl, password, onUnautho
     } catch (caught) { setError(caught instanceof Error ? caught.message : 'Could not save this strategy template.') }
     finally { setBusy(false) }
   }
-  const validLegs = legs.length > 0 && legs.every(leg => numeric(leg.strike) > 0 && numeric(leg.premium) > 0 && numeric(leg.ratio) > 0)
+  const validStructureLegs = legs.length > 0 && legs.every(leg => numeric(leg.strike) > 0 && numeric(leg.ratio) > 0)
+  const validLegs = validStructureLegs && legs.every(leg => numeric(leg.premium) > 0)
+  const recordPaperTrade = async () => {
+    if (!templateName.trim()) { setError('Name this setup before recording it as a paper trade.'); return }
+    if (!validStructureLegs) { setError('Every leg needs a valid strike and ratio before recording the paper trade.'); return }
+    setBusy(true); setError(''); setMessage('')
+    const structure: Structure = { version: 1, kind, underlying: selected, expiry, lots: safeLots, lotSize: safeLotSize, fees: Math.max(0, numeric(fees)), legs: legs.map(leg => ({ action: leg.action, type: leg.type, strike: numeric(leg.strike), premium: numeric(leg.premium), ratio: numeric(leg.ratio) })) }
+    const existing = saved.find(item => item.name.toLocaleLowerCase() === templateName.trim().toLocaleLowerCase())
+    const sameStructure = (left: Structure | null | undefined, right: Structure) => !!left
+      && left.kind === right.kind && left.underlying === right.underlying && left.expiry === right.expiry
+      && left.lots === right.lots && left.lotSize === right.lotSize
+      && left.legs.length === right.legs.length
+      && left.legs.every((leg, index) => {
+        const next = right.legs[index]
+        return leg.action === next.action && leg.type === next.type && leg.strike === next.strike && leg.ratio === next.ratio
+      })
+    try {
+      let strategy = existing
+      if (strategy && !sameStructure(strategy.structure, structure)) {
+        throw new Error('A saved strategy already uses this name with different legs. Change the name to save this setup separately.')
+      }
+      if (!strategy) {
+        strategy = await request<SavedStrategy>('/api/paper-trading/strategies', { method: 'POST', body: JSON.stringify({ name: templateName.trim(), description: templateDescription.trim() || labels[kind], entry_rules: '', exit_rules: '', structure }) })
+        setSaved(current => [...current, strategy as SavedStrategy].sort((a, b) => a.name.localeCompare(b.name)))
+      }
+      const legSummary = legs.map(leg => `${leg.action} ${numeric(leg.ratio)}× ${numeric(leg.strike)} ${leg.type === 'CALL' ? 'CE' : 'PE'}`).join('; ')
+      await request('/api/paper-trading', { method: 'POST', body: JSON.stringify({
+        strategy: strategy.name,
+        instrument: `${selected} options · ${expiry.replace(/_/g, ' ')}`,
+        quantity: safeLots,
+        multiplier: safeLotSize,
+        fees: Math.max(0, numeric(fees)),
+        underlying: selected,
+        expiry,
+        legs: structure.legs.map(({ action, type, strike, ratio }) => ({ action, type, strike, ratio })),
+        notes: `Entry legs: ${legSummary}. Entry premiums are captured from the latest Upstox option-chain snapshot; exit premiums are fetched from a fresh Upstox snapshot when closed.`,
+      }) })
+      setMessage(`Saved “${strategy.name}” and captured fresh option quotes for the paper position. No broker order was placed; review it in Paper Trading.`)
+    } catch (caught) { setError(caught instanceof Error ? caught.message : 'Could not record this paper trade.') }
+    finally { setBusy(false) }
+  }
   const payoffPrices = useMemo(() => {
     const base = spot ?? legs.reduce((sum, leg) => sum + numeric(leg.strike), 0) / Math.max(legs.length, 1)
     return [...new Set([0.8, 0.9, 0.95, 1, 1.05, 1.1, 1.2].map(factor => Math.round(base * factor * 100) / 100).concat(legs.map(leg => numeric(leg.strike))).filter(price => price >= 0))].sort((a, b) => a - b)
@@ -311,13 +379,13 @@ export default function OptionsStrategyBuilder({ apiBaseUrl, password, onUnautho
     <div className="builder-legs-heading"><strong>POSITION LEGS</strong><button className="builder-add-leg" type="button" onClick={addLeg} disabled={legs.length >= 8}><Plus size={13}/> Add leg</button></div>
     {legs.length > 0 && <div className="builder-legs">{legs.map((leg, index) => {
       const market = leg.type === 'CALL' ? chain.find(row => row.strike_price === numeric(leg.strike))?.call_options?.market_data : chain.find(row => row.strike_price === numeric(leg.strike))?.put_options?.market_data
-      return <div className="builder-leg" key={leg.id}><span className="builder-leg-number">{index + 1}</span><label>POSITION<select value={leg.action} onChange={event => setLeg(leg.id, { action: event.target.value as Action, premium: premiumAt(chain, leg.type, event.target.value as Action, numeric(leg.strike)) })}><option>BUY</option><option>SELL</option></select></label><label>OPTION<select value={leg.type} onChange={event => setLeg(leg.id, { type: event.target.value as OptionType, premium: premiumAt(chain, event.target.value as OptionType, leg.action, numeric(leg.strike)) })}><option>CALL</option><option>PUT</option></select></label><label>STRIKE<input type="number" min="0.01" step="any" list={strikes.length ? 'builder-strikes' : undefined} value={leg.strike} onChange={event => setLeg(leg.id, { strike: event.target.value, premium: premiumAt(chain, leg.type, leg.action, numeric(event.target.value)) })} placeholder="Enter strike"/></label><label>ENTRY PREMIUM<input type="number" min="0.01" step="any" value={leg.premium} onChange={event => setLeg(leg.id, { premium: event.target.value })} placeholder="No quote"/></label><label>RATIO<input type="number" min="1" max="100" step="1" value={leg.ratio} onChange={event => setLeg(leg.id, { ratio: event.target.value })}/></label><small className="builder-quote-note">{market?.bid_price != null || market?.ask_price != null ? `Current bid ${currency(market.bid_price ?? null)} · ask ${currency(market.ask_price ?? null)}` : 'No live bid/ask'}</small><button className="builder-remove-leg" type="button" aria-label={`Remove leg ${index + 1}`} onClick={() => setLegs(current => current.filter(item => item.id !== leg.id))}><Trash2 size={14}/></button></div>
+      return <div className="builder-leg" key={leg.id}><span className="builder-leg-number">{index + 1}</span><label>POSITION<select value={leg.action} onChange={event => setLeg(leg.id, { action: event.target.value as Action, premium: premiumAt(chain, leg.type, event.target.value as Action, numeric(leg.strike)) })}><option>BUY</option><option>SELL</option></select></label><label>OPTION<select value={leg.type} onChange={event => setLeg(leg.id, { type: event.target.value as OptionType, premium: premiumAt(chain, event.target.value as OptionType, leg.action, numeric(leg.strike)) })}><option>CALL</option><option>PUT</option></select></label><label>STRIKE<input type="number" min="0.01" step="any" list={strikes.length ? 'builder-strikes' : undefined} value={leg.strike} onChange={event => setLeg(leg.id, { strike: event.target.value, premium: premiumAt(chain, leg.type, leg.action, numeric(event.target.value)) })} placeholder="Enter strike"/></label><label>ENTRY PREMIUM<input type="number" min="0.01" step="any" value={leg.premium} readOnly placeholder="Awaiting quote"/></label><label>RATIO<input type="number" min="1" max="100" step="1" value={leg.ratio} onChange={event => setLeg(leg.id, { ratio: event.target.value })}/></label><small className="builder-quote-note">{market?.bid_price != null || market?.ask_price != null ? `Current bid ${currency(market.bid_price ?? null)} · ask ${currency(market.ask_price ?? null)}` : 'No live bid/ask'}</small><button className="builder-remove-leg" type="button" aria-label={`Remove leg ${index + 1}`} onClick={() => setLegs(current => current.filter(item => item.id !== leg.id))}><Trash2 size={14}/></button></div>
     })}</div>}
     <datalist id="builder-strikes">{strikes.map(strike => <option key={strike} value={strike}/>)}</datalist>
-    <div className="builder-library"><div className="builder-library-tabs"><button type="button" className={libraryTab === 'READY_MADE' ? 'active' : ''} onClick={() => setLibraryTab('READY_MADE')}>Ready-made</button><button type="button" className={libraryTab === 'SAVED' ? 'active' : ''} onClick={() => setLibraryTab('SAVED')}>Saved Strategies {saved.filter(item => item.structure).length ? `(${saved.filter(item => item.structure).length})` : ''}</button></div>
-      {libraryTab === 'READY_MADE' ? <><div className="builder-category-tabs">{(['BULLISH', 'BEARISH', 'NEUTRAL', 'OTHERS'] as const).map(tab => <button type="button" key={tab} className={category === tab ? 'active' : ''} onClick={() => setCategory(tab)}>{tab[0] + tab.slice(1).toLowerCase()}</button>)}<span className="builder-library-expiry">Expiry · {expiry.replace(/_/g, ' ')}</span></div><div className="builder-ready-grid">{readyMade.filter(item => item.category === category).map(item => <button type="button" className="builder-ready-card" key={item.kind} onClick={() => { setKind(item.kind); setLegs(buildPreset(item.kind, chain, spot)); setMessage(`${labels[item.kind]} loaded. Review every leg, expiry, and premium.`); setError('') }}><svg viewBox="0 0 100 54" aria-hidden="true"><line x1="27" x2="87" y1="38" y2="38"/><line x1="27" x2="27" y1="9" y2="44"/><polyline points={item.glyph}/></svg><span>{labels[item.kind]}</span></button>)}</div></> : <div className="builder-saved-grid">{saved.filter(item => item.structure).length ? saved.filter(item => item.structure).map(item => <article key={item.id}><div><strong>{item.name}</strong><small>{item.description || labels[item.structure?.kind || 'CUSTOM']}</small></div><button type="button" onClick={() => loadTemplate(item)}>Load</button></article>) : <div className="builder-chart-empty">No builder templates saved yet. Save this setup below to reuse it.</div>}</div>}
+    <div className="builder-library">{pendingTemplate?.structure && <div className="paper-message success" role="status">Switching to {pendingTemplate.structure.underlying} and loading the saved strategy’s option chain…</div>}{(error || (!pendingTemplate && message)) && <div className={`paper-message ${error ? 'error' : 'success'}`} role={error ? 'alert' : 'status'}>{error || message}</div>}<div className="builder-library-tabs"><button type="button" className={libraryTab === 'READY_MADE' ? 'active' : ''} onClick={() => setLibraryTab('READY_MADE')}>Ready-made</button><button type="button" className={libraryTab === 'SAVED' ? 'active' : ''} onClick={() => setLibraryTab('SAVED')}>Saved Strategies {saved.filter(item => item.structure).length ? `(${saved.filter(item => item.structure).length})` : ''}</button></div>
+      {libraryTab === 'READY_MADE' ? <><div className="builder-category-tabs">{(['BULLISH', 'BEARISH', 'NEUTRAL', 'OTHERS'] as const).map(tab => <button type="button" key={tab} className={category === tab ? 'active' : ''} onClick={() => setCategory(tab)}>{tab[0] + tab.slice(1).toLowerCase()}</button>)}<span className="builder-library-expiry">Expiry · {expiry.replace(/_/g, ' ')}</span></div><div className="builder-ready-grid">{readyMade.filter(item => item.category === category).map(item => <button type="button" className="builder-ready-card" key={item.kind} onClick={() => { setKind(item.kind); setLegs(buildPreset(item.kind, chain, spot)); setMessage(`${labels[item.kind]} loaded. Review every leg, expiry, and premium.`); setError('') }}><svg viewBox="0 0 100 54" aria-hidden="true"><line x1="27" x2="87" y1="38" y2="38"/><line x1="27" x2="27" y1="9" y2="44"/><polyline points={item.glyph}/></svg><span>{labels[item.kind]}</span></button>)}</div></> : <div className="builder-saved-grid">{saved.filter(item => item.structure).length ? saved.filter(item => item.structure).map(item => <article key={item.id}><div><strong>{item.name}</strong><small>{item.description || labels[item.structure?.kind || 'CUSTOM']}</small><small>{item.structure?.underlying || 'Options'} · {item.structure?.legs?.length || 0} legs · {item.structure?.expiry?.replace(/_/g, ' ') || 'expiry not saved'}</small></div><button type="button" onClick={() => loadTemplate(item)}>Load</button></article>) : <div className="builder-chart-empty">No builder templates saved yet. Save this setup below to reuse it.</div>}</div>}
     </div>
-    <div className="builder-save-block"><div className="builder-save-row"><label>STRATEGY NAME<input maxLength={80} value={templateName} onChange={event => setTemplateName(event.target.value)} placeholder="e.g. BANKNIFTY monthly iron condor"/></label><label>NOTES<input maxLength={1000} value={templateDescription} onChange={event => setTemplateDescription(event.target.value)} placeholder="Optional setup description"/></label><button type="button" className="refresh-btn builder-save-button" disabled={busy || !templateName.trim() || !validLegs || !password} onClick={() => void saveTemplate()}><Save size={14}/>{busy ? 'Saving…' : 'Save strategy'}</button></div><small className="builder-save-hint">Enter a name and complete every leg’s strike, premium, and ratio. Saved setups appear in the “Saved Strategies” tab above.</small></div>
+    <div className="builder-save-block"><div className="builder-save-row"><label>STRATEGY NAME<input maxLength={80} value={templateName} onChange={event => setTemplateName(event.target.value)} placeholder={`e.g. ${selected} bull call spread`}/></label><label>NOTES<input maxLength={1000} value={templateDescription} onChange={event => setTemplateDescription(event.target.value)} placeholder="Optional setup description"/></label><button type="button" className="refresh-btn builder-save-button" disabled={busy || !templateName.trim() || !validLegs || !password} onClick={() => void saveTemplate()}><Save size={14}/>{busy ? 'Saving…' : 'Save strategy'}</button><button type="button" className="refresh-btn builder-save-button" disabled={busy || !templateName.trim() || !validStructureLegs || !password} onClick={() => void recordPaperTrade()}><Plus size={14}/>{busy ? 'Recording…' : 'Save & record paper trade'}</button></div><small className="builder-save-hint">Entry premiums for a paper position are fetched from Upstox when you record it (ask for buys, bid for sells). Open-position P&amp;L refreshes from later quote snapshots; closing captures fresh quotes automatically.</small></div>
     </div>
     <div className="builder-right-pane">
       <div className="builder-summary-grid"><div><span>MAX PROFIT</span><strong className="up">{stats.maxGain === Infinity ? 'Unlimited' : currency(stats.maxGain)}</strong></div><div><span>MAX LOSS</span><strong className="down">{stats.maxLoss === Infinity ? 'Unlimited' : currency(stats.maxLoss)}</strong></div><div><span>REWARD / RISK</span><strong>{stats.maxLoss > 0 && Number.isFinite(stats.maxGain) && Number.isFinite(stats.maxLoss) ? `${(stats.maxGain / stats.maxLoss).toFixed(2)} : 1` : '—'}</strong></div><div><span>PROBABILITY OF PROFIT</span><strong>Not modeled</strong></div><div><span>ENTRY CREDIT / DEBIT</span><strong className={stats.netCashFlow >= 0 ? 'up' : 'down'}>{stats.netCashFlow >= 0 ? 'Credit ' : 'Debit '}{currency(Math.abs(stats.netCashFlow))}</strong></div><div><span>BREAKEVEN · EXPIRY</span><strong>{stats.breakEvens.length ? stats.breakEvens.map(currency).join(' · ') : '—'}</strong></div><div><span>TIME VALUE · LIVE</span><strong>{liveValues ? currency(liveValues.timeValue) : '—'}</strong></div><div><span>INTRINSIC VALUE · LIVE</span><strong>{liveValues ? currency(liveValues.intrinsicValue) : '—'}</strong></div><div className="builder-margin-summary"><span>STRATEGY MARGIN · UPSTOX</span><strong>{marginLoading ? 'Calculating…' : marginEstimate ? currency(marginEstimate.finalMargin) : canEstimateMargin ? 'Unavailable' : '—'}</strong><small>{marginEstimate ? `Gross requirement ${currency(marginEstimate.requiredMargin)} · final after basket benefit` : marginError || (canEstimateMargin ? 'Margin estimate is not available for this token or contract.' : 'Build legs from a verified option chain to estimate margin.')}</small></div><div className="builder-account-summary"><span>ACCOUNT AVAILABLE TO TRADE</span><strong>{accountMarginLoading ? 'Loading…' : accountMargin ? currency(accountMargin.availableToTrade) : 'Unavailable'}</strong><small>{accountMargin ? `Cash ${currency(accountMargin.cashAvailable ?? null)} · pledged margin ${currency(accountMargin.pledgeAvailable ?? null)}${marginEstimate ? ` · estimated after this basket ${currency(accountMargin.availableToTrade - marginEstimate.finalMargin)}` : ''}` : accountMarginError || 'Upstox account funds endpoint unavailable.'}</small></div></div>
@@ -330,7 +398,6 @@ export default function OptionsStrategyBuilder({ apiBaseUrl, password, onUnautho
       </div>
     </div>
     </div>
-    {(error || message) && <div className={`paper-message ${error ? 'error' : 'success'}`} role="status">{error || message}</div>}
-    <p className="builder-disclaimer">Expiry-only theoretical payoff from entered premiums and option intrinsic value. Quotes can be stale or unavailable; verify contract expiry, lot size, liquidity, slippage, and charges. This builder does not predict probability or place orders.</p>
+    <p className="builder-disclaimer">Expiry-only theoretical payoff from quoted premiums and option intrinsic value. Quotes can be stale or unavailable; verify contract expiry, lot size, liquidity, slippage, and charges. This builder does not predict probability or place orders.</p>
   </div>
 }

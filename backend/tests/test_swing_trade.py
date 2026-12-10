@@ -23,6 +23,7 @@ from app.swing_trade import (
     SwingTradeDataError,
     build_swing_trade_workbook,
     keep_completed_hourly_candles,
+    keep_completed_75m_candles,
     scan_daily_direction,
     run_swing_trade_scan,
 )
@@ -291,23 +292,23 @@ def test_directional_score_matches_notebook_scale_and_requires_strict_alignment(
     assert tied_short["score"] == 0
 
 
-def test_incomplete_hourly_bar_is_excluded_before_market_close():
+def test_incomplete_75m_bar_is_excluded_before_market_close():
     frame = pd.DataFrame(
         {
             "timestamp": pd.to_datetime(
                 [
+                    "2026-11-06T13:00:00+05:30",
                     "2026-11-06T14:15:00+05:30",
-                    "2026-11-06T15:15:00+05:30",
                 ],
                 utc=True,
             ).tz_convert("Asia/Kolkata")
         }
     )
 
-    result = keep_completed_hourly_candles(frame, datetime.fromisoformat("2026-11-06T15:20:00+05:30"))
+    result = keep_completed_75m_candles(frame, datetime.fromisoformat("2026-11-06T15:20:00+05:30"))
 
     assert len(result) == 1
-    assert result.iloc[-1]["timestamp"].hour == 14
+    assert result.iloc[-1]["timestamp"].hour == 13
 
 
 def test_workbook_export_populates_directional_sheet_and_clears_spread_examples():
@@ -432,9 +433,9 @@ def test_swing_trade_scan_prepares_authenticated_workbook_download(monkeypatch):
     assert response.body[:2] == b"PK"
 
 
-def test_swing_trade_scan_runs_both_timeframes_and_returns_directional_candidates(monkeypatch):
+def test_swing_trade_scan_runs_daily_and_75m_timeframes_and_returns_candidates(monkeypatch):
     daily_end = pd.Timestamp.now(tz="Asia/Kolkata").normalize() - pd.Timedelta(days=1)
-    hourly_end = daily_end + pd.Timedelta(hours=14, minutes=15)
+    confirm_end = daily_end + pd.Timedelta(hours=14, minutes=15)
 
     def rising_frame(count, frequency, end, step):
         closes = [400 + index * step for index in range(count)]
@@ -452,7 +453,7 @@ def test_swing_trade_scan_runs_both_timeframes_and_returns_directional_candidate
         )
 
     daily = rising_frame(240, "D", daily_end, 0.25)
-    hourly = rising_frame(240, "h", hourly_end, 0.1)
+    confirm_75m = rising_frame(240, "75min", confirm_end, 0.1)
     instruments = [
         {
             "segment": "NSE_FO",
@@ -487,24 +488,18 @@ def test_swing_trade_scan_runs_both_timeframes_and_returns_directional_candidate
     ):
         assert client is not None
         assert instrument_key == "equity-abc"
-        assert unit == "days"
-        assert interval == "1"
+        if unit == "days":
+            assert interval == "1"
+            return daily
+        assert unit == "minutes"
+        assert interval == "75"
         assert to_date >= from_date
         assert headers["Authorization"].startswith("Bearer ")
         assert isinstance(request_gate, UpstoxRequestGate)
-        return daily
-
-    async def fake_fetch_hourly(client, instrument_key, as_of, headers, request_gate):
-        assert client is not None
-        assert instrument_key == "equity-abc"
-        assert as_of is not None
-        assert headers["Authorization"].startswith("Bearer ")
-        assert isinstance(request_gate, UpstoxRequestGate)
-        return hourly
+        return confirm_75m
 
     monkeypatch.setattr("app.swing_trade._load_instruments", fake_load_instruments)
     monkeypatch.setattr("app.swing_trade._fetch_candles", fake_fetch_candles)
-    monkeypatch.setattr("app.swing_trade._fetch_hourly_history", fake_fetch_hourly)
 
     result = asyncio.run(run_swing_trade_scan("configured-token"))
 
@@ -514,15 +509,15 @@ def test_swing_trade_scan_runs_both_timeframes_and_returns_directional_candidate
     assert result["rows"][0]["symbol"] == "ABC"
     assert result["rows"][0]["direction"] == "LONG"
 
-    async def failed_fetch_hourly(client, instrument_key, as_of, headers, request_gate):
+    async def failed_fetch_75m(client, instrument_key, as_of, headers, request_gate):
         assert client is not None
         assert instrument_key == "equity-abc"
         assert as_of is not None
         assert headers["Authorization"].startswith("Bearer ")
         assert isinstance(request_gate, UpstoxRequestGate)
-        raise RuntimeError("hourly endpoint failed")
+        raise RuntimeError("75-minute candle endpoint failed")
 
-    monkeypatch.setattr("app.swing_trade._fetch_hourly_history", failed_fetch_hourly)
+    monkeypatch.setattr("app.swing_trade._fetch_75m_history", failed_fetch_75m)
     failed_result = asyncio.run(run_swing_trade_scan("configured-token"))
 
     assert failed_result["metrics"]["eligibleCount"] == 1

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import math
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -108,17 +109,29 @@ async def dashboard(x_dashboard_password: str | None = Header(default=None)):
     return await snapshot()
 
 
+class PaperTradeLeg(BaseModel):
+    action: Literal["BUY", "SELL"]
+    type: Literal["CALL", "PUT"]
+    strike: float = Field(gt=0, le=1_000_000_000, allow_inf_nan=False)
+    premium: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
+    ratio: float = Field(gt=0, le=100, allow_inf_nan=False)
+    instrument_key: str | None = Field(default=None, pattern=r"^NSE_FO\|[A-Za-z0-9]+$")
+
+
 class PaperTradeCreate(BaseModel):
     strategy: str = Field(min_length=1, max_length=80)
     instrument: str = Field(min_length=1, max_length=120)
-    direction: Literal["LONG", "SHORT"]
+    direction: Literal["LONG", "SHORT"] | None = None
     quantity: int = Field(gt=0, le=1_000_000)
     multiplier: float = Field(default=1, gt=0, le=1_000_000, allow_inf_nan=False)
-    entry_price: float = Field(gt=0, le=1_000_000_000, allow_inf_nan=False)
+    entry_price: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
     fees: float = Field(default=0, ge=0, le=1_000_000_000, allow_inf_nan=False)
     stop_loss: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
     target_price: float | None = Field(default=None, gt=0, le=1_000_000_000, allow_inf_nan=False)
     notes: str = Field(default="", max_length=2000)
+    legs: list[PaperTradeLeg] | None = Field(default=None, min_length=1, max_length=8)
+    underlying: str | None = Field(default=None, min_length=1, max_length=30)
+    expiry: str | None = Field(default=None, min_length=1, max_length=40)
 
     @field_validator("strategy", "instrument", "notes", mode="before")
     @classmethod
@@ -147,7 +160,15 @@ class PaperStrategyCreate(BaseModel):
 
 
 class PaperTradeClose(BaseModel):
-    exit_price: float = Field(gt=0, le=1_000_000_000, allow_inf_nan=False)
+    exit_price: float | None = Field(default=None, ge=0, le=1_000_000_000, allow_inf_nan=False)
+    leg_exit_premiums: list[float] | None = Field(default=None, min_length=1, max_length=8)
+
+    @field_validator("leg_exit_premiums")
+    @classmethod
+    def validate_leg_exit_premiums(cls, value):
+        if value is not None and any(not math.isfinite(price) or price < 0 for price in value):
+            raise ValueError("Leg exit premiums must be finite values greater than or equal to zero.")
+        return value
 
 
 class MarginInstrument(BaseModel):
@@ -208,8 +229,126 @@ def paper_trades(
     return {"trades": [serialize_trade(dict(row)) for row in rows]}
 
 
+@app.get("/api/paper-trading/marks")
+async def paper_trade_marks(
+    x_dashboard_password: str | None = Header(default=None),
+    db: Connection = Depends(get_db),
+):
+    require_password(x_dashboard_password)
+    rows = db.execute(text("""SELECT t.*, s.structure AS strategy_structure
+        FROM paper_trades t LEFT JOIN paper_strategies s ON lower(s.name) = lower(t.strategy)
+        WHERE t.status = 'OPEN' ORDER BY t.opened_at DESC LIMIT 200""")).mappings().all()
+    parsed_trades: list[tuple[dict, list[dict]]] = []
+    instrument_keys: set[str] = set()
+    marks: dict[str, dict] = {}
+    api = UpstoxClient(settings.upstox_access_token) if settings.upstox_access_token else None
+    chain_cache: dict[tuple[str, str], list[dict]] = {}
+
+    async def get_chain(underlying: str, expiry: str) -> list[dict]:
+        cache_key = (underlying, expiry)
+        if cache_key in chain_cache:
+            return chain_cache[cache_key]
+        if api is None:
+            raise UpstoxError("Configure the server-side Upstox token to refresh option quotes.")
+        normalized = underlying.upper()
+        if normalized in INDEXES and normalized != "INDIA_VIX":
+            underlying_key = INDEXES[normalized]
+        else:
+            candidates = await api.option_underlying_search(normalized)
+            match = next((item for item in candidates if item.get("segment") == "NSE_FO" and item.get("instrument_type") == "CE" and item.get("underlying_symbol", "").upper() == normalized and item.get("underlying_type") == "EQUITY" and item.get("underlying_key")), None)
+            if not match:
+                raise UpstoxError(f"{normalized} was not found among current NSE stock F&O contracts.")
+            underlying_key = match["underlying_key"]
+        chain = await api.option_chain(underlying_key, expiry)
+        chain_cache[cache_key] = chain
+        return chain
+
+    for row in rows:
+        trade = dict(row)
+        legs = json.loads(trade["legs"]) if trade.get("legs") else []
+        if not legs:
+            marks[trade["id"]] = {"pnl": None, "asOf": None, "stale": True, "error": "No saved option legs to mark."}
+            continue
+        missing_keys = [leg for leg in legs if not leg.get("instrument_key")]
+        if missing_keys:
+            try:
+                structure = json.loads(trade["strategy_structure"]) if trade.get("strategy_structure") else None
+                underlying = structure.get("underlying") if structure else None
+                expiry = structure.get("expiry") if structure else None
+                if not underlying or not expiry:
+                    raise UpstoxError("This older position has no saved underlying and expiry for quote lookup.")
+                chain = await get_chain(underlying, expiry)
+                for leg in missing_keys:
+                    row = next((item for item in chain if isinstance(item.get("strike_price"), (int, float)) and abs(float(item["strike_price"]) - float(leg["strike"])) < 0.01), None)
+                    option = (row.get("call_options") if leg["type"] == "CALL" else row.get("put_options")) if row else None
+                    if not option or not option.get("instrument_key"):
+                        raise UpstoxError(f"Could not resolve the {leg['strike']:g} {leg['type']} contract for this saved expiry.")
+                    leg["instrument_key"] = option["instrument_key"]
+                db.execute(text("UPDATE paper_trades SET legs = :legs WHERE id = :id"), {"legs": json.dumps(legs, separators=(",", ":")), "id": trade["id"]})
+            except (UpstoxError, TypeError, ValueError) as exc:
+                marks[trade["id"]] = {"pnl": None, "asOf": None, "stale": True, "error": f"Could not resolve this position's contracts: {exc}"}
+                continue
+        if api is None:
+            marks[trade["id"]] = {"pnl": None, "asOf": None, "stale": True, "error": "Configure the server-side Upstox token to mark this spread."}
+            continue
+        parsed_trades.append((trade, legs))
+        instrument_keys.update(leg["instrument_key"] for leg in legs)
+
+    if not parsed_trades:
+        return {"status": "unavailable" if not settings.upstox_access_token else "connected", "marks": marks, "asOf": now_iso()}
+    try:
+        quotes = await api.quotes(sorted(instrument_keys))
+    except UpstoxError as exc:
+        for trade, _ in parsed_trades:
+            marks[trade["id"]] = {"pnl": None, "asOf": None, "stale": True, "error": str(exc)}
+        return {"status": "unavailable", "marks": marks, "asOf": now_iso()}
+
+    quote_by_key = {item.get("instrument_token"): item for item in quotes.values() if item.get("instrument_token")}
+    current_time = datetime.now(timezone.utc)
+    for trade, legs in parsed_trades:
+        prices: list[float] = []
+        timestamps: list[datetime] = []
+        missing = False
+        for leg in legs:
+            quote = quote_by_key.get(leg["instrument_key"])
+            price = quote.get("last_price") if quote else None
+            if not isinstance(price, (int, float)) or not math.isfinite(price) or price < 0:
+                missing = True
+                break
+            prices.append(float(price))
+            stamp = quote.get("timestamp")
+            try:
+                parsed_stamp = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")) if stamp else None
+                if parsed_stamp is not None:
+                    if parsed_stamp.tzinfo is None:
+                        parsed_stamp = parsed_stamp.replace(tzinfo=timezone.utc)
+                    timestamps.append(parsed_stamp.astimezone(timezone.utc))
+            except ValueError:
+                pass
+        if missing:
+            marks[trade["id"]] = {"pnl": None, "asOf": None, "stale": True, "error": "Upstox did not return a price for every option leg."}
+            continue
+        pnl = sum(
+            (1 if leg["action"] == "BUY" else -1)
+            * (price - leg["premium"])
+            * leg["ratio"]
+            * trade["quantity"]
+            * trade["multiplier"]
+            for leg, price in zip(legs, prices)
+        ) - trade["fees"]
+        freshest_comparable_time = min(timestamps) if len(timestamps) == len(legs) else None
+        stale = freshest_comparable_time is None or (current_time - freshest_comparable_time).total_seconds() > 300
+        marks[trade["id"]] = {
+            "pnl": round(pnl, 2),
+            "asOf": freshest_comparable_time.isoformat() if freshest_comparable_time else None,
+            "stale": stale,
+            "legs": [{"currentPremium": price} for price in prices],
+        }
+    return {"status": "connected", "marks": marks, "asOf": now_iso()}
+
+
 @app.post("/api/paper-trading", status_code=201)
-def create_paper_trade(
+async def create_paper_trade(
     payload: PaperTradeCreate,
     x_dashboard_password: str | None = Header(default=None),
     db: Connection = Depends(get_db),
@@ -220,37 +359,138 @@ def create_paper_trade(
     strategy = db.execute(text("SELECT name FROM paper_strategies WHERE lower(name) = lower(:name)"), {"name": payload.strategy}).mappings().one_or_none()
     if strategy is None:
         raise HTTPException(status_code=422, detail="Choose a saved strategy before recording a paper trade.")
+    stored_legs: list[dict] | None = None
+    direction = payload.direction
+    entry_price = payload.entry_price
+    if payload.legs:
+        if not settings.upstox_access_token:
+            raise HTTPException(status_code=503, detail="Configure the server-side Upstox token to capture current option premiums.")
+        if not payload.underlying or not payload.expiry:
+            raise HTTPException(status_code=422, detail="Underlying and expiry are required to fetch entry quotes for this options strategy.")
+        try:
+            api = UpstoxClient(settings.upstox_access_token)
+            underlying = payload.underlying.strip().upper()
+            if underlying in INDEXES and underlying != "INDIA_VIX":
+                underlying_key = INDEXES[underlying]
+            else:
+                candidates = await api.option_underlying_search(underlying)
+                match = next((item for item in candidates if item.get("segment") == "NSE_FO" and item.get("instrument_type") == "CE" and item.get("underlying_symbol", "").upper() == underlying and item.get("underlying_type") == "EQUITY" and item.get("underlying_key")), None)
+                if not match:
+                    raise HTTPException(status_code=404, detail=f"{underlying} was not found among current NSE stock F&O contracts.")
+                underlying_key = match["underlying_key"]
+            chain = await api.option_chain(underlying_key, payload.expiry)
+        except UpstoxError as exc:
+            raise HTTPException(status_code=502, detail=f"Could not refresh option quotes: {exc}") from exc
+        stored_legs = []
+        for leg in payload.legs:
+            row = next((item for item in chain if isinstance(item.get("strike_price"), (int, float)) and abs(float(item["strike_price"]) - leg.strike) < 0.01), None)
+            option = (row.get("call_options") if leg.type == "CALL" else row.get("put_options")) if row else None
+            market = option.get("market_data", {}) if option else {}
+            fresh_premium = market.get("ask_price") if leg.action == "BUY" else market.get("bid_price")
+            if not isinstance(fresh_premium, (int, float)) or not math.isfinite(fresh_premium) or fresh_premium <= 0:
+                raise HTTPException(status_code=422, detail=f"Upstox has no current {'ask' if leg.action == 'BUY' else 'bid'} quote for {leg.strike:g} {leg.type}. Refresh the chain or choose a liquid strike.")
+            instrument_key = option.get("instrument_key") if option else None
+            if not instrument_key:
+                raise HTTPException(status_code=422, detail=f"Upstox returned no contract key for {leg.strike:g} {leg.type}.")
+            stored_legs.append({**leg.model_dump(exclude={"premium", "instrument_key"}), "premium": float(fresh_premium), "instrument_key": instrument_key})
+        net_debit = sum((1 if leg["action"] == "BUY" else -1) * leg["premium"] * leg["ratio"] for leg in stored_legs)
+        if abs(net_debit) < 0.01:
+            raise HTTPException(status_code=422, detail="The refreshed option quotes produce a zero net entry premium; this position cannot be recorded safely.")
+        direction = "LONG" if net_debit > 0 else "SHORT"
+        entry_price = abs(net_debit)
+    elif direction is None or entry_price is None:
+        raise HTTPException(status_code=422, detail="Direction and entry price are required for a single-instrument paper trade.")
     trade_id = str(uuid4())
     opened_at = datetime.now(timezone.utc).isoformat()
     db.execute(text("""INSERT INTO paper_trades
-        (id, strategy, instrument, direction, quantity, multiplier, entry_price, fees, stop_loss, target_price, notes, status, opened_at)
-        VALUES (:id, :strategy, :instrument, :direction, :quantity, :multiplier, :entry_price, :fees, :stop_loss, :target_price, :notes, 'OPEN', :opened_at)"""),
+        (id, strategy, instrument, direction, quantity, multiplier, entry_price, fees, stop_loss, target_price, legs, notes, status, opened_at)
+        VALUES (:id, :strategy, :instrument, :direction, :quantity, :multiplier, :entry_price, :fees, :stop_loss, :target_price, :legs, :notes, 'OPEN', :opened_at)"""),
         {"id": trade_id, "strategy": strategy["name"], "instrument": payload.instrument,
-         "direction": payload.direction, "quantity": payload.quantity, "multiplier": payload.multiplier,
-         "entry_price": payload.entry_price, "fees": payload.fees, "stop_loss": payload.stop_loss,
-         "target_price": payload.target_price, "notes": payload.notes, "opened_at": opened_at})
+         "direction": direction, "quantity": payload.quantity, "multiplier": payload.multiplier,
+         "entry_price": entry_price, "fees": payload.fees, "stop_loss": payload.stop_loss,
+         "target_price": payload.target_price, "legs": json.dumps(stored_legs, separators=(",", ":")) if stored_legs else "",
+         "notes": payload.notes, "opened_at": opened_at})
     trade = db.execute(text("SELECT * FROM paper_trades WHERE id = :id"), {"id": trade_id}).mappings().one()
     return serialize_trade(dict(trade))
 
 
 @app.patch("/api/paper-trading/{trade_id}/close")
-def close_paper_trade(
+async def close_paper_trade(
     trade_id: str,
     payload: PaperTradeClose,
     x_dashboard_password: str | None = Header(default=None),
     db: Connection = Depends(get_db),
 ):
     require_password(x_dashboard_password)
-    trade = db.execute(text("SELECT * FROM paper_trades WHERE id = :id"), {"id": trade_id}).mappings().one_or_none()
+    trade = db.execute(text("""SELECT t.*, s.structure AS strategy_structure
+        FROM paper_trades t LEFT JOIN paper_strategies s ON lower(s.name) = lower(t.strategy)
+        WHERE t.id = :id"""), {"id": trade_id}).mappings().one_or_none()
     if trade is None:
         raise HTTPException(status_code=404, detail="Paper trade not found.")
     if trade["status"] != "OPEN":
         raise HTTPException(status_code=409, detail="This paper trade is already closed.")
-    sign = 1 if trade["direction"] == "LONG" else -1
-    pnl = round((payload.exit_price - trade["entry_price"]) * trade["quantity"] * trade["multiplier"] * sign - trade["fees"], 2)
+    stored_legs = json.loads(trade["legs"]) if trade["legs"] else None
+    if stored_legs:
+        if payload.exit_price is not None:
+            raise HTTPException(status_code=422, detail="Options spreads are closed using a fresh quote for each leg.")
+        if payload.leg_exit_premiums is not None:
+            if len(payload.leg_exit_premiums) != len(stored_legs):
+                raise HTTPException(status_code=422, detail="The number of exit premiums must match the open trade legs.")
+            exit_premiums = payload.leg_exit_premiums
+        else:
+            if not settings.upstox_access_token:
+                raise HTTPException(status_code=503, detail="Configure the server-side Upstox token to close this spread at current quotes.")
+            try:
+                structure = json.loads(trade["strategy_structure"]) if trade["strategy_structure"] else None
+                underlying = structure.get("underlying") if structure else None
+                expiry = structure.get("expiry") if structure else None
+                if not underlying or not expiry:
+                    raise UpstoxError("The saved strategy is missing its underlying or expiry.")
+                api = UpstoxClient(settings.upstox_access_token)
+                normalized = underlying.upper()
+                if normalized in INDEXES and normalized != "INDIA_VIX":
+                    underlying_key = INDEXES[normalized]
+                else:
+                    candidates = await api.option_underlying_search(normalized)
+                    match = next((item for item in candidates if item.get("segment") == "NSE_FO" and item.get("instrument_type") == "CE" and item.get("underlying_symbol", "").upper() == normalized and item.get("underlying_type") == "EQUITY" and item.get("underlying_key")), None)
+                    if not match:
+                        raise UpstoxError(f"{normalized} was not found among current NSE stock F&O contracts.")
+                    underlying_key = match["underlying_key"]
+                chain = await api.option_chain(underlying_key, expiry)
+            except UpstoxError as exc:
+                raise HTTPException(status_code=502, detail=f"Could not refresh exit quotes: {exc}") from exc
+            exit_premiums = []
+            for leg in stored_legs:
+                row = next((item for item in chain if isinstance(item.get("strike_price"), (int, float)) and abs(float(item["strike_price"]) - float(leg["strike"])) < 0.01), None)
+                option = (row.get("call_options") if leg["type"] == "CALL" else row.get("put_options")) if row else None
+                market = option.get("market_data", {}) if option else {}
+                exit_premium = market.get("bid_price") if leg["action"] == "BUY" else market.get("ask_price")
+                if not isinstance(exit_premium, (int, float)) or not math.isfinite(exit_premium) or exit_premium <= 0:
+                    raise HTTPException(status_code=422, detail=f"Upstox has no current exit quote for {leg['strike']:g} {leg['type']}.")
+                exit_premiums.append(float(exit_premium))
+        pnl_before_fees = sum(
+            (1 if leg["action"] == "BUY" else -1)
+            * (exit_premium - leg["premium"])
+            * leg["ratio"]
+            * trade["quantity"]
+            * trade["multiplier"]
+            for leg, exit_premium in zip(stored_legs, exit_premiums)
+        )
+        pnl = round(pnl_before_fees - trade["fees"], 2)
+        net_exit_value = abs(sum((1 if leg["action"] == "BUY" else -1) * exit_premium * leg["ratio"] for leg, exit_premium in zip(stored_legs, exit_premiums)))
+        for leg, exit_premium in zip(stored_legs, exit_premiums):
+            leg["exit_premium"] = exit_premium
+        legs_json = json.dumps(stored_legs, separators=(",", ":"))
+    else:
+        if payload.exit_price is None or payload.leg_exit_premiums is not None:
+            raise HTTPException(status_code=422, detail="Enter a single exit price for this paper trade.")
+        sign = 1 if trade["direction"] == "LONG" else -1
+        pnl = round((payload.exit_price - trade["entry_price"]) * trade["quantity"] * trade["multiplier"] * sign - trade["fees"], 2)
+        net_exit_value = payload.exit_price
+        legs_json = ""
     closed_at = datetime.now(timezone.utc).isoformat()
-    result = db.execute(text("UPDATE paper_trades SET exit_price = :exit_price, pnl = :pnl, status = 'CLOSED', closed_at = :closed_at WHERE id = :id AND status = 'OPEN'"),
-                        {"exit_price": payload.exit_price, "pnl": pnl, "closed_at": closed_at, "id": trade_id})
+    result = db.execute(text("UPDATE paper_trades SET exit_price = :exit_price, legs = :legs, pnl = :pnl, status = 'CLOSED', closed_at = :closed_at WHERE id = :id AND status = 'OPEN'"),
+                        {"exit_price": net_exit_value, "legs": legs_json, "pnl": pnl, "closed_at": closed_at, "id": trade_id})
     if result.rowcount != 1:
         raise HTTPException(status_code=409, detail="This paper trade was already closed.")
     trade = db.execute(text("SELECT * FROM paper_trades WHERE id = :id"), {"id": trade_id}).mappings().one()

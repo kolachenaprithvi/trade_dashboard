@@ -104,6 +104,7 @@ def initialize_database() -> None:
                     fees DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (fees >= 0),
                     stop_loss DOUBLE PRECISION,
                     target_price DOUBLE PRECISION,
+                    legs TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED')),
                     pnl DOUBLE PRECISION,
@@ -113,6 +114,12 @@ def initialize_database() -> None:
             """))
             connection.execute(text("CREATE INDEX IF NOT EXISTS idx_paper_trades_opened_at ON paper_trades(opened_at)"))
             connection.execute(text("CREATE INDEX IF NOT EXISTS idx_paper_trades_strategy ON paper_trades(strategy)"))
+            if engine.dialect.name == "sqlite":
+                trade_columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(paper_trades)").all()}
+                if "legs" not in trade_columns:
+                    connection.exec_driver_sql("ALTER TABLE paper_trades ADD COLUMN legs TEXT NOT NULL DEFAULT ''")
+            else:
+                connection.execute(text("ALTER TABLE paper_trades ADD COLUMN IF NOT EXISTS legs TEXT NOT NULL DEFAULT ''"))
             connection.execute(text("""
                 CREATE TABLE IF NOT EXISTS paper_strategies (
                     id TEXT PRIMARY KEY,
@@ -169,11 +176,16 @@ def get_db() -> Generator[Connection, None, None]:
 
 
 def serialize_trade(trade) -> dict:
-    return {key: trade[key] for key in (
+    result = {key: trade[key] for key in (
         "id", "strategy", "instrument", "direction", "quantity", "multiplier",
         "entry_price", "exit_price", "fees", "stop_loss", "target_price", "notes",
         "status", "pnl", "opened_at", "closed_at",
     )}
+    try:
+        result["legs"] = json.loads(trade["legs"]) if trade["legs"] else None
+    except (KeyError, TypeError, ValueError):
+        result["legs"] = None
+    return result
 
 
 def serialize_strategy(strategy) -> dict:

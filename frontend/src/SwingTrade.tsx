@@ -97,10 +97,11 @@ const formatTime = (value: string) => {
     : new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }).format(date)
 }
 
-function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
+function SwingTrade({ apiBaseUrl, password, onUnauthorized, onScanComplete }: {
   apiBaseUrl: string
   password: string
   onUnauthorized: () => void
+  onScanComplete: (notice: { scanId: string; fileName: string; asOf: string }) => void
 }) {
   const [scan, setScan] = useState<SwingScan | null>(null)
   const [scanning, setScanning] = useState(false)
@@ -121,6 +122,7 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
       const body: unknown = await response.json()
       if (!isSwingScan(body)) throw new Error('The swing scan returned an unexpected response.')
       setScan(body)
+      onScanComplete({ scanId: body.scanId, fileName: body.fileName, asOf: body.asOf })
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Swing scan could not be completed.')
     } finally {

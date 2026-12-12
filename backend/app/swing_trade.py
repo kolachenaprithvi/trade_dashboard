@@ -415,10 +415,27 @@ async def _fetch_75m_history(
     headers: dict[str, str],
     request_gate: UpstoxRequestGate,
 ) -> pd.DataFrame:
+    # Most equities have enough 75-minute bars for EMA 200 in this recent
+    # quarter. Fetch it first; only request older quarters when needed.
+    recent_from = as_of - timedelta(days=89)
+    recent = await _fetch_candles(
+        client,
+        instrument_key,
+        "minutes",
+        "75",
+        as_of,
+        recent_from,
+        headers,
+        request_gate,
+    )
+    if len(keep_completed_75m_candles(recent)) >= 220:
+        return recent
+
+    frames: list[pd.DataFrame] = [recent] if not recent.empty else []
     cursor = as_of - timedelta(days=180)
-    frames: list[pd.DataFrame] = []
-    while cursor <= as_of:
-        chunk_end = min(cursor + timedelta(days=89), as_of)
+    older_end = recent_from - timedelta(days=1)
+    while cursor <= older_end:
+        chunk_end = min(cursor + timedelta(days=89), older_end)
         frame = await _fetch_candles(
             client,
             instrument_key,

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Activity, ArrowDownRight, ArrowUpRight, BarChart3, Bell, ChevronDown, ClipboardList, Clock3, Layers3, LockKeyhole, Moon, Radio, RefreshCw, Search, Settings2, ShieldCheck, Signal, Sun, TrendingUp, Wifi, WifiOff, X } from 'lucide-react'
+import { Activity, ArrowDownRight, ArrowUpRight, BarChart3, Bell, ChevronDown, ClipboardList, Clock3, FileDown, Layers3, LockKeyhole, Moon, Radio, RefreshCw, Search, Settings2, ShieldCheck, Signal, Sun, TrendingUp, Wifi, WifiOff, X } from 'lucide-react'
 import OiChangeChart, { type OiStrikeRange } from './OiChangeChart'
 import MarketChart, { chartTimeframes, type ChartIndicators, type ChartTimeframe, type MarketCandle, type SupertrendSettings } from './MarketChart'
 import SwingTrade from './SwingTrade'
@@ -13,6 +13,21 @@ type Candle = MarketCandle
 type ChainRow = { strike_price?: number; call_options?: { instrument_key?: string; market_data?: { ltp?: number; oi?: number; prev_oi?: number; volume?: number; bid_price?: number; ask_price?: number }; option_greeks?: { delta?: number; iv?: number } }; put_options?: { instrument_key?: string; market_data?: { ltp?: number; oi?: number; prev_oi?: number; volume?: number; bid_price?: number; ask_price?: number }; option_greeks?: { delta?: number; iv?: number } } }
 type OiMover = { strike: number; side: 'CALL' | 'PUT'; change: number }
 const API = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '')
+type ScanNotice = { scanId: string; fileName: string; asOf: string; expiresAt: number; read: boolean }
+const scanNoticesKey = 'tradely-scan-notifications'
+const scanExportTtlMs = 30 * 60 * 1000
+function readScanNotices(): ScanNotice[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(scanNoticesKey) || '[]')
+    if (!Array.isArray(value)) return []
+    return value.filter((item): item is ScanNotice => typeof item === 'object' && item !== null
+      && typeof item.scanId === 'string' && typeof item.fileName === 'string'
+      && typeof item.asOf === 'string' && typeof item.expiresAt === 'number'
+      && typeof item.read === 'boolean').slice(0, 10)
+  } catch {
+    return []
+  }
+}
 const symbols = [{ id: 'NIFTY', label: 'NIFTY 50', short: 'NIFTY' }, { id: 'BANKNIFTY', label: 'BANK NIFTY', short: 'BANKNIFTY' }, { id: 'INDIA_VIX', label: 'INDIA VIX', short: 'VIX' }]
 const modules = ['Overview', 'Futures', 'Option Chain', 'OI Analytics', 'Technicals', 'Strategy Lab']
 const chartSettingsKey = 'tradely-chart-settings'
@@ -135,6 +150,10 @@ function App() {
   const [candlesLoading, setCandlesLoading] = useState(false)
   const [candlesError, setCandlesError] = useState('')
   const [showAllStrikes, setShowAllStrikes] = useState(false)
+  const [scanNotices, setScanNotices] = useState<ScanNotice[]>(readScanNotices)
+  const [showNotifications, setShowNotifications] = useState(false)
+  const [downloadingNotice, setDownloadingNotice] = useState<string | null>(null)
+  const [notificationError, setNotificationError] = useState('')
   const [theme, setTheme] = useState<'dark' | 'light'>(() => localStorage.getItem('tradely-theme') === 'light' ? 'light' : 'dark')
   const [futuresLoading, setFuturesLoading] = useState(false)
   const [futuresError, setFuturesError] = useState('')
@@ -153,6 +172,14 @@ function App() {
     document.documentElement.dataset.theme = theme
     localStorage.setItem('tradely-theme', theme)
   }, [theme])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(scanNoticesKey, JSON.stringify(scanNotices))
+    } catch (error) {
+      console.warn('Unable to save scan notifications in this browser.', error)
+    }
+  }, [scanNotices])
 
   useEffect(() => {
     document.documentElement.style.setProperty('--market-data-size', `${dataFontSize}px`)
@@ -347,12 +374,52 @@ function App() {
   const updateSupertrend = (supertrend: SupertrendSettings) => setChartSettings(current => ({ ...current, supertrend }))
   const unlock = (e: React.FormEvent) => { e.preventDefault(); if (!passwordDraft.trim()) return; sessionStorage.setItem('tradely-password', passwordDraft); setPassword(passwordDraft); setShowAccess(false); setPasswordDraft('') }
   const lock = () => { sessionStorage.removeItem('tradely-password'); setPassword(''); setShowAccess(true); setData(empty()) }
+  const recordScanNotification = useCallback((scan: { scanId: string; fileName: string; asOf: string }) => {
+    const notice: ScanNotice = { ...scan, expiresAt: Date.now() + scanExportTtlMs, read: false }
+    setScanNotices(current => [notice, ...current.filter(item => item.scanId !== scan.scanId)].slice(0, 10))
+    setShowNotifications(true)
+    setNotificationError('')
+  }, [])
+  const downloadScanNotice = async (notice: ScanNotice) => {
+    setDownloadingNotice(notice.scanId)
+    setNotificationError('')
+    try {
+      const response = await fetch(`${API}/api/swing-trade/export/${encodeURIComponent(notice.scanId)}`, {
+        headers: { 'X-Dashboard-Password': password },
+      })
+      if (response.status === 401) {
+        onUnauthorized()
+        throw new Error('Sign in again to download this scan.')
+      }
+      if (!response.ok) {
+        let detail = 'This scan file has expired or is no longer available. Run the scan again to create a new download.'
+        try {
+          const body: unknown = await response.json()
+          if (typeof body === 'object' && body !== null && 'detail' in body && typeof body.detail === 'string') detail = body.detail
+        } catch { /* Keep the readable fallback message. */ }
+        throw new Error(detail)
+      }
+      const file = await response.blob()
+      const url = URL.createObjectURL(file)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = notice.fileName
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    } catch (reason) {
+      setNotificationError(reason instanceof Error ? reason.message : 'The scan file could not be downloaded.')
+    } finally {
+      setDownloadingNotice(null)
+    }
+  }
 
   return <div className="app-shell">
     <aside className="rail"><div className="brand-mark">T<span>.</span></div><button className={`rail-item ${screen === 'terminal' ? 'active' : ''}`} onClick={() => setScreen('terminal')} title="Terminal" aria-label="Terminal"><Activity size={18}/></button><button className={`rail-item ${screen === 'swing-trade' ? 'active' : ''}`} onClick={() => setScreen('swing-trade')} title="Swing Trade" aria-label="Swing Trade"><TrendingUp size={18}/></button><button className={`rail-item ${screen === 'paper-trading' ? 'active' : ''}`} onClick={() => setScreen('paper-trading')} title="Paper Trading" aria-label="Paper Trading"><ClipboardList size={18}/></button><button className="rail-item" title="Analytics"><BarChart3 size={18}/></button><button className="rail-item" title="Layouts"><Layers3 size={18}/></button><div className="rail-bottom"><button className="rail-item" title="Security"><ShieldCheck size={18}/></button><button className="rail-item" title="Settings"><Settings2 size={18}/></button><div className="avatar">T</div></div></aside>
     <main className="main-area">
-      <header className="topbar"><div className="crumb"><span className="crumb-muted">WORKSPACE</span><span className="slash">/</span><strong>{screen === 'swing-trade' ? 'SWING TRADE' : screen === 'paper-trading' ? 'PAPER TRADING' : 'INDEX TERMINAL'}</strong><span className="private-badge"><LockKeyhole size={11}/> PRIVATE</span></div><div className="top-actions"><MarketClock/><button className="icon-btn" title="Search"><Search size={16}/></button><button className="icon-btn" title="Notifications"><Bell size={16}/><i/></button><button className="theme-toggle" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`} title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}>{theme === 'dark' ? <Sun size={14}/> : <Moon size={14}/>}<span>{theme === 'dark' ? 'Light' : 'Dark'}</span></button><button className="profile" onClick={lock} title="Lock dashboard">S</button></div></header>
-      {screen === 'swing-trade' ? <SwingTrade apiBaseUrl={API} password={password} onUnauthorized={onUnauthorized} /> : screen === 'paper-trading' ? <PaperTrading apiBaseUrl={API} password={password} onUnauthorized={onUnauthorized} /> : <>
+      <header className="topbar"><div className="crumb"><span className="crumb-muted">WORKSPACE</span><span className="slash">/</span><strong>{screen === 'swing-trade' ? 'SWING TRADE' : screen === 'paper-trading' ? 'PAPER TRADING' : 'INDEX TERMINAL'}</strong><span className="private-badge"><LockKeyhole size={11}/> PRIVATE</span></div><div className="top-actions"><MarketClock/><button className="icon-btn" title="Search"><Search size={16}/></button><div className="notification-wrap"><button className="icon-btn" title="Notifications" aria-label="Notifications" aria-expanded={showNotifications} onClick={() => { setShowNotifications(value => !value); setScanNotices(current => current.map(item => ({ ...item, read: true }))); setNotificationError('') }}><Bell size={16}/>{scanNotices.some(item => !item.read) && <i/>}</button>{showNotifications && <div className="notification-popover" role="dialog" aria-label="Notifications"><div className="notification-heading"><strong>Notifications</strong><button onClick={() => setShowNotifications(false)} aria-label="Close notifications"><X size={14}/></button></div>{notificationError && <p className="notification-error" role="alert">{notificationError}</p>}{scanNotices.length ? <div className="notification-list">{scanNotices.map(notice => { const expired = Date.now() >= notice.expiresAt; return <div className="notification-item" key={notice.scanId}><div className="notification-item-copy"><strong>Swing scan complete</strong><span>{notice.fileName}</span><small>{new Intl.DateTimeFormat('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' }).format(new Date(notice.asOf))} IST · {expired ? 'Download expired' : 'Available for 30 minutes'}</small></div><button className="notification-download" disabled={expired || downloadingNotice === notice.scanId} onClick={() => void downloadScanNotice(notice)} title={expired ? 'Run a new scan to get another file' : 'Download scan workbook'}>{downloadingNotice === notice.scanId ? <RefreshCw size={13} className="swing-spinning"/> : <FileDown size={14}/>}<span>{expired ? 'Expired' : 'Excel'}</span></button></div> })}</div> : <p className="notification-empty">No notifications yet. Completed swing scans will appear here with their Excel download.</p>}</div>}</div><button className="theme-toggle" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`} title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}>{theme === 'dark' ? <Sun size={14}/> : <Moon size={14}/>}<span>{theme === 'dark' ? 'Light' : 'Dark'}</span></button><button className="profile" onClick={lock} title="Lock dashboard">S</button></div></header>
+      {screen === 'swing-trade' ? <SwingTrade apiBaseUrl={API} password={password} onUnauthorized={onUnauthorized} onScanComplete={recordScanNotification} /> : screen === 'paper-trading' ? <PaperTrading apiBaseUrl={API} password={password} onUnauthorized={onUnauthorized} /> : <>
       <section className="heading-row"><div><div className="eyebrow"><span className="eyebrow-line"/> MARKET INTELLIGENCE <span className="eyebrow-date">{new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' }).format(new Date()).toUpperCase()}</span></div><h1>Index Terminal</h1><p className="subtitle">A focused view of the Indian index derivatives market.</p></div><div className="heading-controls"><label className="data-font-control" htmlFor="data-font-size"><span>DATA SIZE</span><input id="data-font-size" type="range" min="18" max="36" step="2" value={dataFontSize} onChange={event => setDataFontSize(Number(event.target.value))} aria-describedby={dataFontSaveError ? 'data-font-save-error' : undefined}/><output htmlFor="data-font-size">{dataFontSize}px</output>{dataFontSaveError && <span className="data-font-error" id="data-font-save-error" role="status">{dataFontSaveError}</span>}</label><button className="session-pill"><span className="session-dot"/> {status === 'connected' ? 'Market session' : 'Session monitor'} <ChevronDown size={14}/></button><button className="refresh-btn" onClick={() => { void loadDashboard(); setReconnectKey(k => k + 1); setChainRefreshKey(key => key + 1) }}><RefreshCw size={14}/> Refresh</button></div></section>
       <div className={`connection-banner ${status === 'connected' ? 'good' : status === 'stale' ? 'warn' : ''}`}><div className="conn-left"><span className="conn-icon">{status === 'connected' ? <Wifi size={14}/> : status === 'stale' ? <Clock3 size={14}/> : <WifiOff size={14}/>}</span><div><strong>{status === 'connected' ? 'Snapshot link established' : status === 'stale' ? 'Data is stale' : status === 'token_missing' ? 'Waiting for data configuration' : status === 'upstream_error' ? 'Upstream unavailable' : 'Connecting to data gateway'}</strong><span>{data.message || 'Authenticated API snapshots · No streaming feed entitlement assumed'}</span></div></div><div className="conn-right"><span className="conn-status"><i className={socketState === 'connected' ? 'green' : ''}/>{socketState === 'connected' ? 'SOCKET ONLINE' : 'RECONNECTING'}</span><span className="divider"/><span className="freshness">UPDATED {ago(data.asOf)}</span></div></div>
       <section className="index-strip">{symbols.map(s => { const q = data.indices[s.id], up = (q?.change || 0) >= 0; return <button onClick={() => selectSymbol(s.id)} className={`index-card ${selected === s.id ? 'selected' : ''}`} key={s.id}><div className="index-top"><span>{s.label}</span><span className={`mini-change ${q ? (up ? 'positive' : 'negative') : ''}`}>{q ? <>{up ? <ArrowUpRight size={12}/> : <ArrowDownRight size={12}/>} {fmt(Math.abs(q.change || 0), 2)}</> : <span className="awaiting">—</span>}</span></div><div className="index-bottom"><strong>{fmt(q?.lastPrice)}</strong><span className="sparkline">{q ? 'SNAPSHOT' : 'NO DATA'}</span></div></button> })}</section>

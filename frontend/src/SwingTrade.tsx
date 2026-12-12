@@ -13,6 +13,9 @@ type SwingCandidate = {
   daily_rsi: number
   daily_adx: number
   relative_volume: number
+  stock_return_20d_percent: number
+  nifty_return_20d_percent: number
+  relative_strength_20d_percentage_points: number
   hourly_rsi: number
   hourly_candle_time: string
 }
@@ -25,6 +28,7 @@ type SwingMetrics = {
   longCount: number
   shortCount: number
   issueCount: number
+  relativeStrengthFilteredCount: number
 }
 type SwingScan = {
   scanId: string
@@ -51,6 +55,7 @@ function isSwingScan(value: unknown): value is SwingScan {
     && typeof value.metrics.foUnderlyingCount === 'number'
     && typeof value.metrics.matchedCount === 'number'
     && typeof value.metrics.issueCount === 'number'
+    && typeof value.metrics.relativeStrengthFilteredCount === 'number'
     && value.rows.every(isSwingCandidate)
 }
 
@@ -65,6 +70,9 @@ function isSwingCandidate(value: unknown): value is SwingCandidate {
     && typeof value.daily_rsi === 'number'
     && typeof value.daily_adx === 'number'
     && typeof value.relative_volume === 'number'
+    && typeof value.stock_return_20d_percent === 'number'
+    && typeof value.nifty_return_20d_percent === 'number'
+    && typeof value.relative_strength_20d_percentage_points === 'number'
     && typeof value.hourly_rsi === 'number'
     && typeof value.hourly_candle_time === 'string'
 }
@@ -165,7 +173,7 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
       <div className="swing-method-icon"><TrendingUp size={17}/></div>
       <div>
         <strong>Daily direction · 75-minute confirmation</strong>
-        <p>Checks NSE single-stock F&O names priced ₹200–₹5,000 with at least 1M daily volume. LONG/SHORT candidates require aligned daily conditions and 75-minute Supertrend 7,2 + 10,3 on the latest completed bar.</p>
+        <p>Checks NSE single-stock F&O names priced ₹200–₹5,000 with at least 1M daily volume. LONG/SHORT candidates require aligned daily conditions, 75-minute confirmation, and relative strength versus NIFTY over 20 completed common sessions.</p>
         <span>Signals are heuristic screening results, not probabilities or investment advice. This scan does not fetch option chains or create spread legs.</span>
       </div>
     </div>
@@ -187,7 +195,7 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
           <div>
             <span className="eyebrow-small">LATEST COMPLETED SCAN</span>
             <h2>Directional candidates</h2>
-            <p>{scan.metrics.candidateCount} setup{scan.metrics.candidateCount === 1 ? '' : 's'} · {formatTime(scan.asOf)}</p>
+            <p>{scan.metrics.candidateCount} setup{scan.metrics.candidateCount === 1 ? '' : 's'} · {scan.metrics.relativeStrengthFilteredCount} blocked by relative strength · {formatTime(scan.asOf)}</p>
           </div>
           <button className="refresh-btn swing-download-button" onClick={() => void downloadWorkbook()} disabled={downloading || scanning}>
             <Download size={14}/>{downloading ? 'Preparing workbook…' : 'Download Excel'}
@@ -195,7 +203,7 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
         </div>
         {scan.rows.length ? <div className="table-scroll swing-table-scroll">
           <table className="swing-table">
-            <thead><tr><th>DIRECTION</th><th>SYMBOL</th><th>SETUP</th><th>SCORE</th><th>GRADE</th><th>DAILY CLOSE</th><th>DAILY RSI</th><th>DAILY ADX</th><th>REL. VOL.</th><th>75M RSI</th><th>LAST 75M BAR</th></tr></thead>
+            <thead><tr><th>DIRECTION</th><th>SYMBOL</th><th>SETUP</th><th>SCORE</th><th>GRADE</th><th>DAILY CLOSE</th><th>DAILY RSI</th><th>DAILY ADX</th><th>REL. VOL.</th><th>RS VS NIFTY · 20D</th><th>75M RSI</th><th>LAST 75M BAR</th></tr></thead>
             <tbody>{scan.rows.map(row => <tr key={`${row.symbol}-${row.direction}`}>
               <td><span className={`swing-direction ${row.direction.toLowerCase()}`}>{row.direction === 'LONG' ? <TrendingUp size={13}/> : <TrendingDown size={13}/>} {row.direction}</span></td>
               <td className="swing-symbol">{row.symbol}</td>
@@ -206,6 +214,13 @@ function SwingTrade({ apiBaseUrl, password, onUnauthorized }: {
               <td>{formatNumber(row.daily_rsi)}</td>
               <td>{formatNumber(row.daily_adx)}</td>
               <td>{formatNumber(row.relative_volume)}x</td>
+              <td
+                className={row.relative_strength_20d_percentage_points >= 0 ? 'swing-score' : 'swing-direction short'}
+                title={`Stock ${formatNumber(row.stock_return_20d_percent)}% · NIFTY ${formatNumber(row.nifty_return_20d_percent)}% over the same 20 completed sessions`}
+              >
+                {row.relative_strength_20d_percentage_points > 0 ? '+' : ''}{formatNumber(row.relative_strength_20d_percentage_points)} pp
+                <small className="swing-rs-detail">Stock {formatNumber(row.stock_return_20d_percent)}% · NIFTY {formatNumber(row.nifty_return_20d_percent)}%</small>
+              </td>
               <td>{formatNumber(row.hourly_rsi)}</td>
               <td>{formatTime(row.hourly_candle_time)}</td>
             </tr>)}</tbody>

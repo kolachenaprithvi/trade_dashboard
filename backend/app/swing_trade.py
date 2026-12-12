@@ -35,6 +35,9 @@ _UPSTOX_COOLDOWN_UNTIL = 0.0
 MIN_SPOT_PRICE = 200
 MAX_SPOT_PRICE = 5000
 MIN_DAILY_VOLUME = 1_000_000
+RELATIVE_STRENGTH_LOOKBACK_SESSIONS = 20
+NIFTY_50_INSTRUMENT_KEY = "NSE_INDEX|Nifty 50"
+NSE_MARKET_CLOSE = (15, 30)
 
 SCANNER_CONFIG = {
     "continuation": {
@@ -72,6 +75,9 @@ EXPORT_HEADERS = [
     "daily_rsi",
     "daily_adx",
     "relative_volume",
+    "stock_return_20d_percent",
+    "nifty_return_20d_percent",
+    "relative_strength_20d_percentage_points",
     "75m_close",
     "75m_rsi",
     "daily_supertrend_direction",
@@ -275,6 +281,71 @@ def _candles_frame(candles: list[list[Any]]) -> pd.DataFrame:
         .sort_values("timestamp")
         .reset_index(drop=True)
     )
+
+
+def _keep_completed_daily_candles(
+    frame: pd.DataFrame,
+    now: datetime | None = None,
+) -> pd.DataFrame:
+    """Drop today's still-forming daily candle during the NSE session."""
+    if frame.empty:
+        return frame
+
+    current_time = now or datetime.now(IST)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=IST)
+    else:
+        current_time = current_time.astimezone(IST)
+
+    timestamps = pd.to_datetime(frame["timestamp"], utc=True).dt.tz_convert(IST)
+    if (
+        timestamps.iloc[-1].date() == current_time.date()
+        and (current_time.hour, current_time.minute) < NSE_MARKET_CLOSE
+    ):
+        return frame.iloc[:-1].copy().reset_index(drop=True)
+    return frame
+
+
+def calculate_relative_strength(
+    stock_daily: pd.DataFrame,
+    nifty_daily: pd.DataFrame,
+    lookback_sessions: int = RELATIVE_STRENGTH_LOOKBACK_SESSIONS,
+    now: datetime | None = None,
+) -> dict[str, float] | None:
+    """Compare same-date stock and NIFTY returns over completed sessions.
+
+    Relative strength is expressed in percentage points: stock return minus
+    NIFTY return. One more aligned close than the lookback is needed to measure
+    the requested number of session-to-session returns.
+    """
+    stock = _keep_completed_daily_candles(stock_daily, now)
+    nifty = _keep_completed_daily_candles(nifty_daily, now)
+    if stock.empty or nifty.empty:
+        return None
+
+    stock_dates = pd.to_datetime(stock["timestamp"], utc=True).dt.tz_convert(IST).dt.date
+    nifty_dates = pd.to_datetime(nifty["timestamp"], utc=True).dt.tz_convert(IST).dt.date
+    stock_closes = pd.DataFrame({"date": stock_dates, "stock_close": stock["close"].astype(float)})
+    nifty_closes = pd.DataFrame({"date": nifty_dates, "nifty_close": nifty["close"].astype(float)})
+    aligned = stock_closes.merge(nifty_closes, on="date", how="inner").sort_values("date")
+    aligned = aligned.drop_duplicates(subset="date", keep="last").tail(lookback_sessions + 1)
+    if len(aligned) < lookback_sessions + 1:
+        return None
+
+    stock_start = float(aligned["stock_close"].iloc[0])
+    stock_end = float(aligned["stock_close"].iloc[-1])
+    nifty_start = float(aligned["nifty_close"].iloc[0])
+    nifty_end = float(aligned["nifty_close"].iloc[-1])
+    if min(stock_start, stock_end, nifty_start, nifty_end) <= 0:
+        return None
+
+    stock_return = (stock_end / stock_start - 1) * 100
+    nifty_return = (nifty_end / nifty_start - 1) * 100
+    return {
+        "stock_return_20d_percent": round(stock_return, 2),
+        "nifty_return_20d_percent": round(nifty_return, 2),
+        "relative_strength_20d_percentage_points": round(stock_return - nifty_return, 2),
+    }
 
 
 async def _fetch_candles(
@@ -631,6 +702,7 @@ async def _scan_stock(
     client: httpx.AsyncClient,
     stock: dict[str, str],
     as_of: date,
+    nifty_daily: pd.DataFrame,
     headers: dict[str, str],
     request_gate: UpstoxRequestGate,
 ) -> dict[str, Any]:
@@ -671,6 +743,14 @@ async def _scan_stock(
                 **result_base,
                 "status": "INSUFFICIENT_DAILY_DATA",
                 "error": "Fewer than 220 daily candles returned",
+            }
+
+        relative_strength = calculate_relative_strength(daily, nifty_daily)
+        if relative_strength is None:
+            return {
+                **result_base,
+                "status": "INSUFFICIENT_RELATIVE_STRENGTH_DATA",
+                "error": "Fewer than 21 common completed daily closes for the NIFTY comparison",
             }
 
         hourly = keep_completed_75m_candles(
@@ -774,6 +854,7 @@ async def _scan_stock(
             "daily_rsi": round(float(daily_last["rsi14"]), 2),
             "daily_adx": round(float(daily_last["adx14"]), 2),
             "relative_volume": round(float(daily_last["relative_volume"]), 2),
+            **relative_strength,
             "hourly_close": round(float(hourly_last["close"]), 2),
             "hourly_ema50": round(float(hourly_last["ema50"]), 2),
             "hourly_ema200": round(float(hourly_last["ema200"]), 2),
@@ -785,7 +866,20 @@ async def _scan_stock(
             "daily_candle_time": str(daily_last["timestamp"]),
             "hourly_candle_time": str(hourly_last["timestamp"]),
         }
-        return _score_candidate(result) if direction != "NONE" else result
+        if direction != "NONE":
+            relative_strength_value = relative_strength["relative_strength_20d_percentage_points"]
+            passes_relative_strength = (
+                relative_strength_value > 0 if direction == "LONG" else relative_strength_value < 0
+            )
+            if not passes_relative_strength:
+                return {
+                    **result,
+                    "direction": "NONE",
+                    "setup": "FILTERED_RELATIVE_STRENGTH",
+                    "status": "FILTERED_RELATIVE_STRENGTH",
+                }
+            return _score_candidate(result)
+        return result
     except UpstoxRateLimitError as exc:
         return {
             **result_base,
@@ -816,9 +910,23 @@ async def run_swing_trade_scan(token: str) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=timeout, limits=limits) as client:
             instruments = await _load_instruments(client)
             universe, underlying_count, matched_count = _build_universe(instruments)
+            nifty_daily = await _fetch_candles(
+                client,
+                NIFTY_50_INSTRUMENT_KEY,
+                "days",
+                "1",
+                as_of,
+                as_of - timedelta(days=540),
+                headers,
+                request_gate,
+            )
+            if len(_keep_completed_daily_candles(nifty_daily)) < RELATIVE_STRENGTH_LOOKBACK_SESSIONS + 1:
+                raise SwingTradeDataError(
+                    "Upstox returned insufficient completed NIFTY history for the relative-strength filter."
+                )
             scan_results = await asyncio.gather(
                 *(
-                _scan_stock(client, stock, as_of, headers, request_gate)
+                    _scan_stock(client, stock, as_of, nifty_daily, headers, request_gate)
                     for stock in universe
                 )
             )
@@ -829,7 +937,11 @@ async def run_swing_trade_scan(token: str) -> dict[str, Any]:
         raise SwingTradeDataError("The swing scan could not be completed. Check the backend logs.") from exc
 
     eligible_count = sum(bool(result.get("eligible")) for result in scan_results)
-    successful = [result for result in scan_results if result.get("status") == "OK"]
+    successful = [
+        result
+        for result in scan_results
+        if result.get("status") in {"OK", "FILTERED_RELATIVE_STRENGTH"}
+    ]
     candidates = [
         result
         for result in successful
@@ -861,7 +973,7 @@ async def run_swing_trade_scan(token: str) -> dict[str, Any]:
             "issue": result.get("error", result.get("status", "Unknown scan issue")),
         }
         for result in scan_results
-        if result.get("status") not in {"OK", "FILTERED_OUT"}
+        if result.get("status") not in {"OK", "FILTERED_OUT", "FILTERED_RELATIVE_STRENGTH"}
     ]
     if any(result.get("status") == "RATE_LIMITED" for result in scan_results):
         raise UpstoxRateLimitError(
@@ -876,6 +988,9 @@ async def run_swing_trade_scan(token: str) -> dict[str, Any]:
             "eligibleCount": eligible_count,
             "scannedCount": len(successful),
             "candidateCount": len(candidates),
+            "relativeStrengthFilteredCount": sum(
+                result.get("status") == "FILTERED_RELATIVE_STRENGTH" for result in scan_results
+            ),
             "longCount": sum(item["direction"] == "LONG" for item in candidates),
             "shortCount": sum(item["direction"] == "SHORT" for item in candidates),
             "issueCount": len(issues),
@@ -919,6 +1034,7 @@ def build_swing_trade_workbook(scan: dict[str, Any]) -> tuple[str, bytes]:
     notes = {
         "Purpose": "Daily/75-minute bullish and bearish stock-direction scan for NSE F&O underlyings.",
         "Candidate filter": "NSE F&O underlyings matched to NSE equities, priced ₹200–₹5,000, with at least 1,000,000 daily volume.",
+        "Relative strength vs NIFTY": "Uses 20 completed common trading sessions. LONG signals pass only when stock return exceeds NIFTY 50; SHORT signals pass only when stock return is below NIFTY 50. The excess return is expressed in percentage points and is a filter, not a probability.",
         "Export scope": "Directional Scan contains LONG and SHORT stock candidates. Spread tabs are blank because this scanner does not calculate option quotes or legs.",
         "75-minute Supertrend confirmation": "Both 7,2 and 10,3 must agree on the latest completed 75-minute candle. The active candle is ignored until it closes (the final 14:15 bar completes at the 15:30 market close).",
     }
@@ -938,7 +1054,7 @@ def build_swing_trade_workbook(scan: dict[str, Any]) -> tuple[str, bytes]:
         method.cell(row_number, 2, note)
     method["B12"] = "Directional score ranks indicator alignment; it is not a probability or guarantee of return."
     for row in method.iter_rows(min_row=1, max_row=method.max_row):
-        if row[0].value in {"Export scope", "75-minute Supertrend confirmation"}:
+        if row[0].value in {"Export scope", "75-minute Supertrend confirmation", "Relative strength vs NIFTY"}:
             row[1].alignment = Alignment(wrap_text=True, vertical="top")
 
     issues_sheet = workbook["Data Issues"] if "Data Issues" in workbook.sheetnames else workbook.create_sheet("Data Issues")
@@ -976,6 +1092,9 @@ def build_swing_trade_workbook(scan: dict[str, Any]) -> tuple[str, bytes]:
                 candidate.get("daily_rsi"),
                 candidate.get("daily_adx"),
                 candidate.get("relative_volume"),
+                candidate.get("stock_return_20d_percent"),
+                candidate.get("nifty_return_20d_percent"),
+                candidate.get("relative_strength_20d_percentage_points"),
                 candidate.get("hourly_close"),
                 candidate.get("hourly_rsi"),
                 candidate.get("daily_supertrend_direction"),

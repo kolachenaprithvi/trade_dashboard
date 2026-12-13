@@ -19,6 +19,7 @@ from sqlalchemy.engine import Connection
 
 from .config import settings
 from .database import database_configured, database_is_durable, get_db, initialize_database, serialize_strategy, serialize_trade
+from .index_signals import current_week_spread, get_index_signal
 from .swing_trade import SwingTradeDataError, build_swing_trade_workbook, run_swing_trade_scan
 from .upstox import BANK_STOCKS, INDEXES, UpstoxClient, UpstoxError
 
@@ -702,6 +703,28 @@ async def candles(
         return {"mode": "snapshot", "status": "connected", "symbol": normalized, "timeframe": timeframe, "candles": rows, "asOf": now_iso()}
     except UpstoxError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@app.get("/api/index-signal/{symbol}")
+async def index_signal(symbol: str, x_dashboard_password: str | None = Header(default=None)):
+    require_password(x_dashboard_password)
+    normalized = symbol.upper()
+    if normalized not in {"NIFTY", "BANKNIFTY"}:
+        raise HTTPException(status_code=404, detail="Signals are available for NIFTY and BANK NIFTY only.")
+    if not settings.upstox_access_token:
+        raise HTTPException(status_code=503, detail="Configure the server-side Upstox access token to run index research signals.")
+    try:
+        result = await get_index_signal(normalized, settings.upstox_access_token)
+        if result.get("signal") in {"LONG", "SHORT"} and result.get("status") == "ready":
+            result["candidateSpread"] = await current_week_spread(normalized, result["signal"], settings.upstox_access_token)
+        else:
+            result["candidateSpread"] = None
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except UpstoxError as exc:
+        logger.info("Live option candidate unavailable for %s (%s)", normalized, type(exc).__name__)
+        return {"symbol": normalized, "signal": "NO_TRADE", "candidateSpread": None, "researchOnly": True, "message": "A verified live option-chain snapshot was unavailable."}
 
 
 @app.post("/api/swing-trade/scan")

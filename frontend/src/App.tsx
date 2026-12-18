@@ -412,16 +412,27 @@ function App() {
     return () => { live = false }
   }, [module, password])
   const chainStats = useMemo(() => chain.reduce((acc, row) => { const call = row.call_options?.market_data, put = row.put_options?.market_data; acc.call += call?.oi || 0; acc.put += put?.oi || 0; if (call?.oi != null && call.prev_oi != null) { acc.callChange += call.oi - call.prev_oi; acc.callChangeCount += 1 } if (put?.oi != null && put.prev_oi != null) { acc.putChange += put.oi - put.prev_oi; acc.putChangeCount += 1 } return acc }, { call: 0, put: 0, callChange: 0, putChange: 0, callChangeCount: 0, putChangeCount: 0 }), [chain])
-  const oiMovers = useMemo(() => chain.flatMap(row => {
-    const strike = row.strike_price
-    if (strike == null || !Number.isFinite(strike)) return []
-    return (['CALL', 'PUT'] as const).flatMap(side => {
-      const marketData = side === 'CALL' ? row.call_options?.market_data : row.put_options?.market_data
-      if (marketData?.oi == null || marketData.prev_oi == null || !Number.isFinite(marketData.oi) || !Number.isFinite(marketData.prev_oi)) return []
-      const change = marketData.oi - marketData.prev_oi
-      return change === 0 ? [] : [{ strike, side, change }]
-    })
-  }).sort((a, b) => Math.abs(b.change) - Math.abs(a.change) || a.strike - b.strike || Number(a.side === 'PUT') - Number(b.side === 'PUT')).slice(0, 5), [chain])
+  const oiMovers = useMemo(() => {
+    const strikes = chain
+      .filter((row): row is ChainRow & { strike_price: number } => typeof row.strike_price === 'number' && Number.isFinite(row.strike_price))
+      .sort((a, b) => a.strike_price - b.strike_price)
+    if (!strikes.length) return []
+    const spot = quote?.lastPrice
+    const atmIndex = spot == null
+      ? Math.floor(strikes.length / 2)
+      : strikes.reduce((best, row, index) =>
+        Math.abs(row.strike_price - spot) < Math.abs(strikes[best].strike_price - spot) ? index : best, 0)
+    const visibleStrikes = strikes.slice(Math.max(0, atmIndex - 10), atmIndex + 11)
+    return visibleStrikes.flatMap(row => {
+      const strike = row.strike_price
+      return (['CALL', 'PUT'] as const).flatMap(side => {
+        const marketData = side === 'CALL' ? row.call_options?.market_data : row.put_options?.market_data
+        if (marketData?.oi == null || marketData.prev_oi == null || !Number.isFinite(marketData.oi) || !Number.isFinite(marketData.prev_oi)) return []
+        const change = marketData.oi - marketData.prev_oi
+        return change === 0 ? [] : [{ strike, side, change }]
+      })
+    }).sort((a, b) => Math.abs(b.change) - Math.abs(a.change) || a.strike - b.strike || Number(a.side === 'PUT') - Number(b.side === 'PUT')).slice(0, 5)
+  }, [chain, quote?.lastPrice])
   const oiBands = useMemo(() => {
     const spot = quote?.lastPrice
     const strikes = chain.filter(row => typeof row.strike_price === 'number').sort((a, b) => (a.strike_price || 0) - (b.strike_price || 0))
@@ -560,7 +571,7 @@ function OverviewPanel({ selected, expiry, candles, loading, error, onRefresh, i
   return <>
     <section className="panel oi-movers-panel" aria-live="polite">
       <div className="oi-movers-heading">
-        <div><span className="eyebrow-small">OPTIONS POSITIONING</span><h2>Top 5 OI change</h2><p>{label} · {expiry.replace(/_/g, ' ')} · ranked by largest absolute change</p></div>
+        <div><span className="eyebrow-small">OPTIONS POSITIONING</span><h2>Top 5 OI change</h2><p>{label} · {expiry.replace(/_/g, ' ')} · ranked by largest absolute change within 10 strikes either side of ATM</p></div>
         <span className={`unavailable-pill ${oiLoading ? 'oi-loading-pill' : ''}`}>{oiLoading ? 'UPDATING' : oiError ? 'UNAVAILABLE' : oiMovers.length ? 'SNAPSHOT' : 'NO CHANGE'}</span>
       </div>
       {oiError
